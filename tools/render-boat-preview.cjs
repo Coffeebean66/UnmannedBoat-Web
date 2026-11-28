@@ -4,12 +4,15 @@ const path = require('node:path');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
+const {BOAT_MODELS}=require('../public/utils/boatModelProfiles');
+const quality=process.argv[5]||'high';
+if(!Object.hasOwn(BOAT_MODELS,quality))throw Error('模型画质须为low或high');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function main() {
   const server = http.createServer((request, response) => {
     const file = request.url === '/bundle.js' ? path.join(root, 'public/utils-bundle.js') :
-      request.url === '/boat.glb' ? path.join(root, 'public/assets/boat_jnu_motors_v6.glb') : null;
+      request.url === '/boat.glb' ? path.join(root, 'public', BOAT_MODELS[quality].url) : null;
     if (file) { response.setHeader('Content-Type', request.url.endsWith('.js') ? 'text/javascript' : 'model/gltf-binary'); response.end(fs.readFileSync(file)); }
     else { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><html><body style="margin:0;background:transparent"><canvas id="preview" width="2560" height="1120"></canvas><script src="/bundle.js"></script></body></html>'); }
   });
@@ -60,6 +63,7 @@ async function main() {
       renderer.cameraYaw = ${Number(process.argv[2] || 125)};
       renderer.cameraPitch = ${Number(process.argv[3] || 20)};
       renderer.draw([0,0,0,1], {waterEnabled:false});
+      if(renderer.gl.getError()!==renderer.gl.NO_ERROR)throw Error('Boat WebGL draw failed');
       window.previewRenderer = renderer;
       const copy = document.createElement('canvas'); copy.width = canvas.width; copy.height = canvas.height;
       const ctx = copy.getContext('2d'); ctx.drawImage(canvas,0,0);
@@ -74,9 +78,9 @@ async function main() {
       context.drawImage(copy,minX,minY,w,h,(640-w*scale)/2,(280-h*scale)/2,w*scale,h*scale);
       return {png:output.toDataURL('image/png'), primitives:model.primitives.length};
     })()`);
-    const output = path.resolve(root, process.argv[4] || 'public/assets/boat-jnu-preview.png');
+    const output = path.resolve(root, process.argv[4] || 'public/assets/boat-final-v8-preview.png');
     fs.writeFileSync(output, Buffer.from(result.png.split(',')[1], 'base64'));
-    console.log(JSON.stringify({ output, primitives: result.primitives }));
+    console.log(JSON.stringify({ output, quality, primitives: result.primitives }));
   } finally { socket?.close(); browser.kill(); await new Promise(resolve => server.close(resolve)); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

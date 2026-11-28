@@ -2,6 +2,8 @@
  * 模型参数只在停稳写入时求解，采样周期固定100ms；与原20项参数独立。 */
 'use strict';
 const P=require('./uart4Protocol');
+/* 此顺序同时决定 15 个 uint16 的线缆布局和表单元数据，不能仅为界面排序而调整。
+   scale 是“每个工程单位对应多少协议整数”，默认值 value 已经是协议整数。 */
 const fields=Object.freeze([
   ['speedGainMmS','船速模型稳态增益',100,20000,1000,'m/s',2500,'船速 LQI','100%推进时的稳态船速初估；应以水测结果校准。'],
   ['speedTauMs','船速响应时间常数',100,10000,1000,'s',2000,'船速 LQI','固定推进阶跃后达到最终速度变化约63%的时间。'],
@@ -26,6 +28,8 @@ function validate(values){
     fields.some(f=>!Object.hasOwn(values,f.key)||!Number.isInteger(values[f.key])||values[f.key]<f.min||values[f.key]>f.max))throw Error('LQR参数必须包含完整的15项范围内数值');
   return values;
 }
+/* 复用通用参数帧的外壳，但使用独立命令类型；CRC 必须在填入类型和全部参数后重算。
+   sequence 用于关联本次请求，不能用遥测序号或界面当前算法代替。 */
 function command(kind,sequence,values){
   if(!Object.hasOwn(kinds,kind))throw Error('LQR参数命令不正确');
   if(kind==='optimalRead'){if(values!==undefined)throw Error('读取LQR参数不能附带写入值');}else validate(values);
@@ -53,6 +57,8 @@ function inspectResponse(value){
   return {frame:{messageType:0x92,status:b[5],requestSequence:u32(6),timestampMs:u32(10),parameters,maxTargetMmS:u16(44)},error:''};
 }
 function response(value){return inspectResponse(value).frame;}
+/* 航线外环在服务器执行，启动任务时将船端确认的定点参数换回秒、权重和角度。
+   运行中任务使用自己的配置快照，界面修改值不会绕过参数确认直接进入控制。 */
 function guidanceConfig(values){validate(values);return {sampleS:.1,headingTauS:values.guidanceTauMs/1000,crossWeight:values.guidanceQCrossX100/100,
   headingWeight:values.guidanceQYawX100/100,inputWeight:values.guidanceRInputX100/100,maxOffsetDeg:values.guidanceMaxCdeg/100};}
 module.exports={fields,defaults,kinds,validate,command,response,inspectResponse,guidanceConfig};

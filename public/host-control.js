@@ -7,6 +7,9 @@
       this.document=document;this.fetch=fetch;this.auth=auth;this.toast=toast;
       this.context={deviceId:'',connected:false,authenticated:false,parameterBusy:false};
       this.value=null;this.busy=false;this.polling=false;this.generation=0;this.error='';this.readAt=0;
+      /* context是外部连接上下文；value是服务器读回的船端状态，两者不能相互推导。
+         busy串行化开关操作，polling防止250ms定时器重叠GET；readAt记录本地接收时刻。
+         generation切换时废弃旧请求结果，单纯中止fetch并不能证明船端未执行命令。 */
       this.buttons=[...document.querySelectorAll('[data-host-control-toggle]')];
       for(const button of this.buttons)button.addEventListener('click',()=>this.toggle());
       this.timer=setInterval(()=>this.poll(),250);
@@ -16,6 +19,8 @@
       this.render();
     }
     canOperate(){return this.auth?.enabled===true&&this.auth?.ready===true&&['admin','driver'].includes(this.auth?.user?.role);}
+    /* 切船或切换登录会话时递增 generation：旧请求即使随后成功，也不能覆盖新上下文。
+       value 是服务器转述的船端快照，不能根据按钮点击提前推断单片机已接管。 */
     update(next){
       if(next.deviceId!==this.context.deviceId||next.authenticated!==this.context.authenticated){
         ++this.generation;this.controller?.abort();this.value=null;this.busy=false;this.error='';this.readAt=0;
@@ -23,6 +28,9 @@
       this.context={...this.context,...next};this.render();
     }
     async request(deviceId,enabled){
+      /* enabled===undefined执行只读GET；true/false都执行POST，false不是“省略参数”。
+         3秒计时只界定浏览器等待，超时后不能把开关强行恢复成点击之前的状态。
+         返回的JSON仍由poll/toggle核对deviceId和generation后才能使用。 */
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),3000);
       if(enabled!==undefined)this.controller=controller;
       try{
@@ -43,9 +51,13 @@
       }catch(error){if(generation===this.generation){this.value=null;this.error=error.name==='AbortError'?'上位机状态读取超时':error.message;}}
       finally{this.polling=false;this.render();}
     }
+    /* POST 只有匹配到 STM32 确认后才返回成功；请求超时代表结果未知，需要重新读取。
+       此开关控制船上的本地上位机，不使用网页驾驶租约，关闭页面不会自动关闭它。 */
     async toggle(){
       if(this.busy||!this.canOperate()||!this.context.connected||this.context.parameterBusy||!this.value?.ready||performance.now()-this.readAt>1500)return;
       const deviceId=this.context.deviceId,generation=++this.generation,enabled=!this.value?.hostControl?.enabled;
+      /* 发POST前递增代次，正在返回的旧GET因此不能把新开关结果覆盖回去。
+         操作期间只显示等待确认；成功时广播真实enabled，失败则清value并重新读取。 */
       this.busy=true;this.error='';this.render();
       try{
         const value=await this.request(deviceId,enabled);
@@ -56,9 +68,14 @@
       }catch(error){if(generation===this.generation){this.value=null;this.error=error.name==='AbortError'?'切换结果未知，正在重新读取船端状态':error.message;this.toast(this.error);}}
       finally{if(generation===this.generation){this.busy=false;this.render();this.poll();}}
     }
+    /* enabled 表示控制权开关，valid 表示串口目标有效，两者独立。
+       把本地已经经过的时间加到快照年龄，避免网络停更后仍把旧目标显示为实时目标。
+       协议单位 mm/s、0.01° 在展示时换成 m/s、度；未启用控制也可观察有效目标。 */
     render(){
       const {deviceId,connected,authenticated,parameterBusy}=this.context,value=this.value,host=value?.hostControl;
       const fresh=connected&&host?.valid&&host.ageMs+performance.now()-this.readAt<host.timeoutMs,enabled=host?.enabled===true;
+      /* 例：快照到达时ageMs=100，页面又经过150ms，则显示按至少250ms年龄判断。
+         fresh仅用于目标显示；真正是否执行、何时300ms停推由单片机精确时间判断。 */
       const put=(id,text)=>{const node=this.document.getElementById(id);if(node&&node.textContent!==text)node.textContent=text;};
       put('hostTargetSpeed',fresh?(host.targetSpeedMmS/1000).toFixed(3):'--');
       put('hostTargetHeading',fresh?(host.targetHeadingCdeg/100).toFixed(2):'--');

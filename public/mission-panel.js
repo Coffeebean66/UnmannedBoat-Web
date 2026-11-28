@@ -67,6 +67,9 @@
     }
     fillForm(){ $('missionName').value=this.route.name;$('missionSpeed').value=this.route.speedMps;$('missionRadius').value=this.route.arrivalRadiusM;$('missionLoopEnabled').checked=this.route.loopEnabled===true;$('missionLoopCount').value=this.route.loopCount??1;$('missionRouteSelect').value=this.route.id||''; }
     select(id){
+      /* drafts按deviceId保存编辑副本；routes/queues来自服务器航线库，runs是当前执行状态。
+         切船先保留旧草稿，再清船位/目录并开启新查询，generation使旧查询无法回填。
+         选择编辑航线不等于选择船舶，更不等于改动运行中的任务快照。 */
       if(id===this.deviceId)return;
       if(this.deviceId){this.readForm();this.drafts.set(this.deviceId,{route:clone(this.route),dirty:this.dirty});}
       this.deviceId=id;this.generation++;this.controller?.abort();this.routes=[];this.queues=[];this.home=null;this.position=null;this.curveEditing=-1;
@@ -82,6 +85,9 @@
       }finally{clearTimeout(timer);}
     }
     async poll(force=false){
+      /* 轮询只读状态，不发送运动心跳；网页关闭后任务是否继续由服务器执行器负责。
+         force刷新会中止旧查询，返回时同时核对generation与controller对象身份。
+         状态中断时清除可用船位并标记statusError，编辑草稿仍保留供用户核对。 */
       if(!this.admin)return;
       if(this.polling&&!force)return;
       if(force)this.controller?.abort();
@@ -105,6 +111,8 @@
       finally{this.busy=false;this.render();this.poll(true);}
     }
     notice(text,error=false){$('missionNotice').textContent=text;$('missionNotice').dataset.error=String(error);}
+    /* 编辑的是浏览器草稿，保存时连同 revision 交给服务器检查并发修改。
+       generation 变化表示已切船/换账户，旧保存响应不能回填到新的编辑对象。 */
     async save(){
       const id=this.deviceId,generation=this.generation;this.readForm();
       const {name,speedMps,arrivalRadiusM,loopEnabled,loopCount,points,segments}=this.route;
@@ -124,6 +132,8 @@
       this.route=route?clone(route):this.blank();this.curveEditing=-1;this.dirty=false;this.drafts.set(this.deviceId,{route:clone(this.route),dirty:false});
       this.fillForm();this.renderPoints();this.render();this.draw();this.fit();
     }
+    /* 启动只引用已保存的航线版本；后续航点推进和循环由服务器执行，网页不发定时舵量。
+       recordTrack 只决定哪些航段留下实测轨迹，虚线段仍然正常航行。 */
     async execute(action,recordTrack=false){
       if(this.dirty)throw Error('请先保存修改后的航线');
       const id=this.deviceId,authKey=this.authKey;
@@ -254,6 +264,9 @@
       this.setSegments(segments);this.curveEditing=-1;this.changed();
     }
     changeRecording(index,record){
+      /* segments[index]描述第index到index+1航点间的整条航段，曲线也按这一段处理。
+         record默认省略即记录，显式false表示虚线不记录；这里只改草稿，保存后才持久化。
+         此标志不改变航行几何和速度，只有“开始并记录轨迹”才由执行器采纳。 */
       if(!this.canEdit())return;
       const segments=this.segments();segments[index]={...segments[index]};
       if(record)delete segments[index].record;else segments[index].record=false;
@@ -265,11 +278,15 @@
       if(segment?.type==='curve'){segment.control={latitude:Number(p.latitude.toFixed(7)),longitude:Number(p.longitude.toFixed(7))};this.curveEditing=-1;this.changed();this.notice('弯曲控制点已更新，请核对蓝色实际路径后保存。');}
     }
     mutatePoints(action){
+      /* 删点/换序后按原端点对象关系找仍存在的航段，保留它的曲线与记录选项。
+         新产生的端点连接重置为直线，避免把旧曲线控制点错误套到完全不同的航段。 */
       const before=[...this.route.points],segments=this.segments();action();
       // 只保留端点关系未变的曲线，删点/换序产生的新连接恢复为直线。
       this.setSegments(this.route.points.slice(1).map((end,i)=>{const start=this.route.points[i],j=before.findIndex((p,k)=>p===start&&before[k+1]===end);return j>=0?segments[j]:{type:'line'};}));
       this.curveEditing=-1;this.changed();
     }
+    /* 航点保持 WGS84，segments[i] 描述 points[i] 到 points[i+1] 的直线/曲线与记录选项。
+       地图点击和标记拖动均由地图适配层反算坐标后进入这里，不能再次转换 GCJ-02。 */
     addPoint(p){
       if(!this.canEdit())return;
       if(!Number.isFinite(p.latitude)||!Number.isFinite(p.longitude)||Math.abs(p.latitude)>85||Math.abs(p.longitude)>180)return this.notice('航点须位于纬度 ±85° 内',true);

@@ -124,6 +124,8 @@
     listen(target,event,handler){target.addEventListener(event,handler);this.handlers.push([target,event,handler]);}
     text(id,value){const text=String(value??'--');if(this.nodes[id].textContent!==text)this.nodes[id].textContent=text;}
     visible(){return window.BoatWorkspace?.current==='driving'&&!this.document.hidden;}
+    /* admin 是沿用的函数名，驾驶员也可驾驶；这里仅决定界面入口，服务端仍会鉴权。
+       permitted 还要求驾驶页可见、当前船连接有效且没有调参/布局编辑等互斥操作。 */
     admin(){return this.auth?.enabled===true&&this.auth?.ready===true&&['admin','driver'].includes(this.auth?.user?.role);}
     permitted(){return this.visible()&&this.admin()&&this.context.connected&&this.context.authenticated&&DEVICE.test(this.context.deviceId)&&!this.context.parameterBusy&&!this.layout?.editing&&(!this.navigation||this.navigation.mode==='manual'&&!this.navigation.editingHome&&!this.navigation.busy);}
     editing(target){return !!(target?.isContentEditable||target?.closest?.('input,select,textarea,[contenteditable="true"],dialog[open]'));}
@@ -216,6 +218,9 @@
       return Math.round(value*100);
     }
     inputs() {
+      /* forward/turn为-1～1，limit为百分数，乘10得到协议的千分比输入。
+         例如限幅20%、满前进产生throttle=200；闭环最终m/s仍由船端最大速度参数换算。
+         航向模式把turn置0，转向键改的是targetHeading，不能再叠加人工差速。 */
       const amount=Math.round(Math.max(5,Math.min(100,Number(this.nodes.driverLimit.value)||20))*10);
       const {forward,turn}=this.motion();
       const mode=this.testMode?0:Number(this.nodes.driverMode.value);
@@ -228,6 +233,8 @@
     payload(action,id=this.context.deviceId,leaseId=this.leaseId) {
       return {deviceId:id,clientId:this.clientId,action,leaseId,sequence:++this.sequence,...this.inputs()};
     }
+    /* 接管请求先发送零推进/零转向，只有收到归属匹配的船端确认才设置 active。
+       等待期间若换船或失去操作条件，需释放迟到结果中的租约，防止遗留控制权。 */
     async acquire({gamepadLB=false}={}) {
       if(!this.permitted()||this.active||this.pending||!this.remote?.ready)return;
       if(this.testMode&&!this.remote?.testSupported){this.toast('当前船端不支持测试场景，请先更新固件');return;}
@@ -274,6 +281,8 @@
         }
       } finally {this.polling=false;this.render();}
     }
+    /* 输入范围是 -1000～1000（即 -100%～100%），通过递增 sequence 区分新旧命令。
+       心跳只发送当前输入；状态查询不替代驾驶输入，也不能延长船端输入看门狗。 */
     async sendInput() {
       if(!this.active||!this.permitted())return;
       const now=performance.now();
@@ -289,12 +298,16 @@
       }
       const generation=this.generation,controller=new AbortController(),request={controller,superseded:false};
       const payload=this.payload('input');this.inputRequests.set(payload.sequence,request);
+      /* 每个在途请求独立保存AbortController，序号一直前进，不将被替代的旧输入重新入队。
+         请求被浏览器取消不表示服务器没收到；船端仍以同租约严格递增序号判新旧。 */
       this.lastInputSentAt=now;this.lastInputSignature=signature;this.renderKeys();
       try {
         const value=await this.api(payload,{timeout:RESPONSE_TIMEOUT_MS,controller});
         if(generation!==this.generation||request.superseded||payload.sequence<=this.lastAcceptedSequence)return;
         if(!value.active||!value.owned||value.state!==1||value.status!=='active'||value.leaseId!==this.leaseId||!!value.testMode!==this.testMode)return this.stop(value.message||'单片机不再处于电脑操控状态');
         this.lastAcceptedSequence=payload.sequence;this.lastInputResponseAt=performance.now();
+        /* 本地超时依据“最近有效输入响应”，不因发出新HTTP、读到遥测或GET状态而续期。
+           若返回顺序是12再11，11被前面的序号检查丢弃，不能回退显示或恢复旧杆量。 */
         if((value.sequence??0)>=(this.remote?.sequence??0))this.remote=value;
       } catch(error) {
         if(generation!==this.generation||request.superseded||payload.sequence<this.lastAcceptedSequence)return;
@@ -305,11 +318,16 @@
       } finally {if(this.inputRequests.get(payload.sequence)===request)this.inputRequests.delete(payload.sequence);this.render();}
     }
     releaseDetached(id,leaseId,emergency=false) {
+      /* 参数id/leaseId显式指向原设备，切船后不能使用this.context里的新船来释放旧租约。
+         停船负载强制零推进/零转向；keepalive尽力跨页面退出完成发送。
+         紧急停止后再请求释放，分别完成撤推与结束租约；服务端/船端仍有独立看门狗。 */
       const stop=this.payload(emergency?'stop':'release',id,leaseId);stop.throttle=0;stop.turn=0;
       // keepalive用于关闭/切页时尽力发出停船；船端仍独立检查500ms心跳，不能依靠此请求保证。
       const task=this.api(stop,{timeout:600,keepalive:true}).catch(()=>{});
       if(emergency)task.finally(()=>{const release=this.payload('release',id,leaseId);release.throttle=release.turn=0;this.api(release,{timeout:600,keepalive:true}).catch(()=>{});});
     }
+    /* 先让本地输入、计时请求和手柄状态失效，再尽力向服务端释放本浏览器租约。
+       generation 防止停止之前发出的 HTTP 响应迟到后重新恢复 active 状态。 */
     stop(message='已停船并退出电脑操控',emergency=false) {
       const wasActive=this.active||this.pending,id=this.context.deviceId,leaseId=this.leaseId;
       this.gamepad?.haptics?.stop();
@@ -341,6 +359,8 @@
       this.keys.add(event.code);this.renderKeys();this.sendInput();
     }
     keyUp(event) {
+      /* 松键必须立即发送当前组合，而不等待浏览器自动重复或下一次固定心跳。
+         同时按前后/左右时motion按相减归零，释放其中一个后会得到仍按住的方向。 */
       const key=KEYS[event.code];if(!key)return;
       if(this.keys.has(event.code)){event.preventDefault();this.keys.delete(event.code);this.renderKeys();this.sendInput();}
     }

@@ -1,4 +1,6 @@
 // 同时检查 MCU 反馈年龄与手机收帧后经过的时间，断流时不显示旧船速。
+/* receivedAt 与 now 使用同一单调时钟，不能混入 Date.now() 的系统时间。
+   返回的 -- 是展示缺失值，不能在后续控制或统计中按数值零处理。 */
 function prepareBoatDisplay(frame, receivedAt, now, connected) {
   const b = frame && frame.boat;
   const elapsed = Math.max(0, now - receivedAt);

@@ -1,5 +1,5 @@
-/* 加载随包附带的静态纯色 GLB 2.0。保留节点层级和材质颜色，补算法线；
- * 当前船模无纹理、动画或压缩扩展，不需要额外下载 3D 库或解码器。 */
+/* 加载静态GLB 2.0：保留材质、拆分法线和线性顶点色，旧模型缺法线时补算。
+ * 船体网格不依赖外部纹理/压缩解码器，两档模型共用显示边界以保持大小和旋转中心一致。 */
 const { identity, multiply, nodeMatrix, transformPoint } = require('./boatAttitude');
 
 function parseGlb(input) {
@@ -79,21 +79,33 @@ function parseGlb(input) {
             primitive.extensions || !primitive.attributes) fail('模型不是静态三角网格');
         const positions = readAccessor(primitive.attributes.POSITION, 'VEC3');
         const count = positions.length / 3;
+        const normals = primitive.attributes.NORMAL === undefined ? null : readAccessor(primitive.attributes.NORMAL, 'VEC3');
+        const colors = primitive.attributes.COLOR_0 === undefined ? null : readAccessor(primitive.attributes.COLOR_0, 'VEC3');
+        if (normals && normals.length !== positions.length || colors &&
+            (colors.length !== positions.length || colors.some(value => value < 0 || value > 1))) fail('模型法线或顶点色无效');
         if (count > 65536) fail('模型单个网格顶点过多');
         const sourceIndices = primitive.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) :
           readAccessor(primitive.indices, 'SCALAR');
         if (sourceIndices.length % 3 || sourceIndices.some(value => value >= count)) fail('模型三角索引无效');
         // 本船模的索引文件为 uint32，但实际均小于 65536；转 uint16 兼容 WebGL 1。
         const indices = new Uint16Array(sourceIndices);
+        const normalMatrix = normals ? normalTransform(world) : null;
         for (let i = 0; i < count; i += 1) {
           const point = transformPoint(world, positions.subarray(i * 3, i * 3 + 3));
           point.forEach((value, axis) => { positions[i * 3 + axis] = value; min[axis] = Math.min(min[axis], value); max[axis] = Math.max(max[axis], value); });
+          if (normals) {
+            const [x,y,z] = normals.subarray(i*3,i*3+3);
+            const transformed = [0,1,2].map(row => normalMatrix[row*3]*x + normalMatrix[row*3+1]*y + normalMatrix[row*3+2]*z);
+            const length = Math.hypot(...transformed);
+            normals.set(length > 1e-10 ? transformed.map(value => value/length) : [0,1,0], i*3);
+          }
         }
         const material = (document.materials || [])[primitive.material] || {};
         const pbr = material.pbrMetallicRoughness || {};
         const color = pbr.baseColorFactor || [1, 1, 1, 1];
         if (color.length !== 4 || !color.every(value => Number.isFinite(value) && value >= 0 && value <= 1)) fail('模型颜色无效');
-        primitives.push({ positions, indices, color, normals: computeNormals(positions, indices),
+        primitives.push({ positions, indices, color, colors, normals: normals || computeNormals(positions, indices),
+          deckTread: material.extras?.boatSurface === 'checkerPlate',
           metallic: pbr.metallicFactor === undefined ? 1 : pbr.metallicFactor,
           roughness: pbr.roughnessFactor === undefined ? 1 : pbr.roughnessFactor });
       }
@@ -106,8 +118,17 @@ function parseGlb(input) {
   for (const node of scene.nodes || []) visit(node, identity());
   const span = Math.max(...max.map((value, axis) => value - min[axis]));
   if (!primitives.length || !Number.isFinite(span) || span < 1e-8) fail('模型没有可见几何');
-  const center = min.map((value, axis) => (value + max[axis]) / 2);
-  const scale = 2.7 / span;
+  const reference = document.asset.extras?.normalizationBounds;
+  if (reference !== undefined && (!reference || !Array.isArray(reference.min) || !Array.isArray(reference.max) ||
+      reference.min.length !== 3 || reference.max.length !== 3 ||
+      ![...reference.min,...reference.max].every(Number.isFinite) || reference.min.some((value,axis) =>
+        value > min[axis] + span*0.001 || reference.max[axis] < max[axis] - span*0.001 || value > reference.max[axis])))
+    fail('模型显示边界无效');
+  const displayMin = reference?.min || min, displayMax = reference?.max || max;
+  const displaySpan = Math.max(...displayMax.map((value,axis) => value-displayMin[axis]));
+  if (!Number.isFinite(displaySpan) || displaySpan < 1e-8 || displaySpan > span*2) fail('模型显示边界无效');
+  const center = displayMin.map((value, axis) => (value + displayMax[axis]) / 2);
+  const scale = 2.7 / displaySpan;
   // 模型的显示水线以 glTF 世界坐标米为单位，随几何一起归一化。
   // 新船模包含水下推进器，不能再用旧船模中心下方的固定偏移。
   const waterline = document.asset.extras?.waterlineY;
@@ -118,6 +139,15 @@ function parseGlb(input) {
     for (let i = 0; i < primitive.positions.length; i += 1)
       primitive.positions[i] = (primitive.positions[i] - center[i % 3]) * scale;
   return { primitives, bounds: { min, max, center, scale }, waterLevel };
+}
+
+/* 逆转置处理非均匀缩放；不能像位置那样乘普通3×3矩阵，否则高光方向会变形。 */
+function normalTransform(m) {
+  const a=m[0],b=m[4],c=m[8],d=m[1],e=m[5],f=m[9],g=m[2],h=m[6],i=m[10];
+  const cofactor=[e*i-f*h,f*g-d*i,d*h-e*g,c*h-b*i,a*i-c*g,b*g-a*h,b*f-c*e,c*d-a*f,a*e-b*d];
+  const determinant=a*cofactor[0]+b*cofactor[1]+c*cofactor[2];
+  if (!Number.isFinite(determinant) || Math.abs(determinant)<1e-12) throw Error('模型法线变换无效');
+  return cofactor.map(value=>value/determinant);
 }
 
 function computeNormals(positions, indices) {

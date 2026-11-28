@@ -1,4 +1,6 @@
 /* 每船视频来源：WVP 由 ZLM 直接播放；本机 RTSP → MediaMTX 独立保留录像路径。 */
+/* 单船“选择哪一路图传”和服务器“如何连接媒体服务”分开保存/导出。
+ * 浏览器使用允许公开的播放描述，WVP点播与服务端鉴权资料留在后台处理。 */
 'use strict';
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const { createWvpClient, readWvpConfig, ID } = require('./wvp-client');

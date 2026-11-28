@@ -12,6 +12,10 @@ const {fault}=require('./mission-store');
 const ACTIVE=new Set(['preparing','acquiring','running','stopping']);
 const pendingFeedback=message=>Object.assign(fault(503,message),{code:'MISSION_FEEDBACK_PENDING'});
 function feedback(bridge,id,now){
+  /* 任务只读实时导航缓存，不能从telemetry-history恢复旧位置来继续发推力。
+     检查传输年龄+源反馈年龄，并独立验证定位、速度、船头航向。
+     原始RTK速率有效可进入准备阶段，三点中值预热/电调状态在船端及运行阶段继续检查。
+     返回sourceTick用于识别真正的新RTK样本，100ms服务器定时器不能自行增加到点次数。 */
   if(!bridge?.brokerConnected||!bridge.get?.(id)?.online)throw fault(503,'船端已离线，任务停止');
   const sample=bridge.navigationSnapshot?.(id),elapsed=sample?now-sample.receivedAt:Infinity;
   const v=sample?.velocity?.velocity,b=sample?.boat?.boat;
@@ -80,7 +84,14 @@ class MissionService{
     if(!old||old.runId!==runId||old.status!=='paused'||!old.stopConfirmed)throw fault(409,'当前任务不可继续，请刷新并确认已暂停停船');
     return this.begin(id,structuredClone(old.route),old.action,old);
   }
+  // 运行实例持有航线/队列快照，编辑或删除航线库不会偷偷改变正在执行的几何。
+  // runId区分每次启动，异步准备结束后还要检查current，防止停止后迟到的结果重新接管。
   begin(id,route,action,resuming=null,queue=null,recordTrack=false){
+    /* 运行阶段：preparing读实参 -> acquiring等零输入接管 -> running逐轮引导 ->
+       stopping等停止确认 -> completed/stopped/paused/failed。
+       phase进一步区分接近起点、沿线、返回起点和任务组转场，不能只看targetIndex。
+       任务组持有各航线定义副本；普通route引用也来自存储层返回的值副本。
+       运行实例只保留在进程内，服务重启可保留航线库，但不会恢复成正在航行。 */
     if(this.closed||this.store.error)throw fault(503,this.store.error||'任务服务正在关闭');
     if(this.active(id))throw fault(409,'这艘船已有任务，请先停止当前任务');
     const position=feedback(this.bridge,id,this.now());
@@ -107,7 +118,13 @@ class MissionService{
     return this.snapshot(job);
   }
   current(job){return !this.closed&&this.jobs.get(job.id)===job&&ACTIVE.has(job.status)&&job.status!=='stopping';}
+  // 先读取设备实际最大船速和算法参数，再申请零输入控制租约；不是用默认满杆值猜航速。
+  // 服务器负责航线引导，STM32仍执行自身船速/航向闭环与执行器保护。
   async prepare(job){
+    /* 先读实参再申请控制锁：参数读取与驾驶互斥，反过来会阻止自己读取最大速度。
+       maximum单位mm/s，航速单位m/s；LQR读取还带通用最大速度和15项外环配置。
+       参数就绪后再次检查船端算法，防止等待期间算法切换导致任务使用错误模型。
+       每个await后检查current，用户停止/重新启动后旧异步结果不得复活原任务。 */
     // 只在点击执行时读取一次参数，在申请控制锁之前完成，不猜测满杆速度。
     const packet=await this.bridge.requestParameters(job.id,job.onlineTuning?'optimalRead':'read',undefined,{signal:job.controller.signal});
     if(!this.current(job))return;
@@ -141,6 +158,7 @@ class MissionService{
     return this.snapshot(job);
   }
   pause(id){const job=this.jobs.get(id);if(!job||!['preparing','acquiring','running'].includes(job.status))throw fault(409,'当前没有可以暂停的任务');this.stopJob(job,'paused','任务已暂停，需手动继续');return this.snapshot(job);}
+  // “已经请求停止”和“船端确认停止”分开保存。只有后者才能完成暂停并允许恢复任务。
   stopJob(job,result,message){
     if(this.jobs.get(job.id)!==job||!ACTIVE.has(job.status)||job.status==='stopping')return;
     job.controller.abort();job.result=result;job.message=message;job.commandSpeedMps=0;job.feedbackWait=null;
@@ -167,6 +185,10 @@ class MissionService{
     q.completedLoops=1;this.stopJob(job,'completed','任务队列已全部完成');
   }
   arrived(job,now){
+    /* “到一个点”与“完成一圈/一组”分别处理：
+       goto/home到目标即结束；普通单程到最后点结束；航线循环先终点直返起点才计圈。
+       任务组转下一航线起点仍沿用原租约；整组循环返回首条起点后才累计组轮次。
+       每次切目标重置arrivalCount，避免同一份近邻定位连跳多个航点。 */
     if(job.action==='goto'){this.stopJob(job,'completed','已到达任务开始点');return;}
     if(job.action==='home'){this.stopJob(job,'completed','已到达返航点');return;}
     if(job.phase==='transit'||job.phase==='queueReturning'){
@@ -194,6 +216,9 @@ class MissionService{
     job.commandSpeedMps=0;
   }
   waitForFeedback(job,message,now){
+    /* 短暂反馈缺失保留租约但改为零PWM模式，包含差速在内的推进全部撤销。
+       不能仅发送“目标船速0+角度模式”，否则航向环可能仍原地转动。
+       since记录本次连续异常的起点，反复轮询不能刷新它；默认5秒未恢复就结束任务。 */
     // 切到零 PWM，防止零船速的角度闭环仍原地转向；租约保持，禁止重放旧推力。
     if(!job.feedbackWait){job.feedbackWait={since:now};job.arrivalCount=0;this.tracks.break(job);}
     if(now-job.feedbackWait.since>=this.feedbackRecoveryMs)throw fault(503,message+'，连续 '+this.feedbackRecoveryMs/1000+' 秒未恢复，任务停止');
@@ -201,6 +226,10 @@ class MissionService{
     this.zeroInput(job);
   }
   step(job){
+    /* 单轮控制只做：确认租约/算法 -> 验证新反馈 -> 到点与阶段推进 -> 几何引导 ->
+       根据角差/距离限速 -> 生成新的目标速度比例及真北航向 -> 发当前输入。
+       服务器控制航线外环；STM32仍控制船速/航向内环，服务器不直接计算左右PWM。
+       新定位决定到点计数，定时器决定输入发送节拍，两者频率不能混为一谈。 */
     const now=this.now(),cj=job.controlJob,cap=this.control.cap(job.id);
     const algorithm=this.bridge.get(job.id).controlAlgorithm?.id;
     if(algorithm!==undefined&&algorithm!==job.algorithm)throw fault(409,'船端算法已变化，任务停止');
@@ -215,6 +244,8 @@ class MissionService{
     }else if(now-job.lastSourceAt>=1000){this.waitForFeedback(job,'定位样本超过 1 秒未更新',now);return;}
     if(!p.motorsValid||!p.headingValid){this.waitForFeedback(job,!p.motorsValid?'电调反馈暂时失效':'船端航向反馈暂时失效',now);return;}
     if(job.feedbackWait){
+      /* 恢复分两步：先以当前船头方向、零推进切回航向模式，再等船端模式/反馈确认。
+         不一看到RTK回包就恢复旧油门；确认后从当前航段重新引导，并分开实测轨迹断点。 */
       if(!job.feedbackWait.rearming){job.feedbackWait.rearming=true;this.zeroInput(job,2,Math.round(p.heading*100)%36000);job.message='反馈已恢复，正在零输入恢复航向闭环';return;}
       if(cap.mode!==2||p.mode!==2||p.enabled===false||!p.speedValid){this.zeroInput(job,2,Math.round(p.heading*100)%36000);return;}
       // 重新接近当前航点；异常期间不计无进展，不跨缺失定位连接实测轨迹。
@@ -256,6 +287,9 @@ class MissionService{
     // 大角度先原地转向；到点等待第二个定位样本时只保持零推力。
     job.commandSpeedMps=g.distanceM<=radius||error>70?0:slow*Math.max(0,Math.cos(error*Math.PI/180));
     const input={...job.input,throttle:Math.min(1000,Math.round(job.commandSpeedMps*1000000/job.maximum)),targetHeading:Math.round(job.heading*100)%36000};
+    /* commandSpeedMps/maximum(mm/s)先乘1000统一单位，再乘1000编码满量程比例。
+       例如1m/s、最大2500mm/s得到throttle=400（40%目标速率），不是40%电机PWM。
+       heading是罗盘度，乘100变为cdeg；最终PWM由船端选定的PID/LQR与执行限制决定。 */
     this.control.command(job.id,job.owner,job.clientId,job.leaseId,++job.sequence,'input',input);
     job.message=job.action==='hold'?(g.distanceM<=radius?'定点保持 · 范围内守位':'定点保持 · 正在回到目标位置'):job.action==='home'?'正在返回已保存返航点':(job.action==='goto'||job.phase==='approach'?'前往开始点':job.loopEnabled?'第 '+(job.completedLoops+1)+' / '+job.loopCount+' 圈 · '+(job.phase==='returning'?'终点返回起点':'沿线航行'):'航线执行')+' · 航点 '+(job.index+1)+' / '+job.route.points.length;
     if(job.queue){
@@ -263,6 +297,8 @@ class MissionService{
       job.message=q.definition.name+' · 第 '+Math.min(q.completedLoops+1,q.definition.loopEnabled?q.definition.loopCount:1)+' / '+(q.definition.loopEnabled?q.definition.loopCount:1)+' 轮 · 航线 '+(q.index+1)+' / '+q.routes.length+' · '+phase;
     }
   }
+  // 定时器属于服务器进程，网页关闭不会停止任务；服务重启仅恢复航线库，不自动重启航行。
+  // 航点推进、短暂反馈恢复及循环计数均由同一运行实例维护，页面只读取其快照。
   refresh(){
     if(this.closed)return;
     for(const job of this.jobs.values()){

@@ -300,6 +300,8 @@ function decodeParameterFrame(bytes) {
 }
 
 // v2 保留旧速度/年龄偏移，26..37 新增经纬度、航向、有效位；Z 不再使用。
+/* 此处解码的是 STM32 转发后的遥测帧，不是 USART3 收到的上位机大端原始帧。
+   x/y 保留东/北方向的有符号分速度；是否有效仍需结合源标志和数据年龄判断。 */
 function decodeVelocityFrame(bytes) {
   const data = normalizeBytes(bytes);
   const hasNavigation = data.length === UART4.RTK_FRAME_SIZE && data[2] === UART4.RTK_VERSION;
@@ -345,7 +347,14 @@ function decodeVelocityFrame(bytes) {
 
 // 船体遥测独立于原始RTK帧：船速曲线使用PID实际采用的三点中值合速率。
 // v1/28只有船速信息，v2/36追加航向及三模式；必须同时检查版本、类型和长度。
+/* targetMps/requestedMps 可带正负，actualMps 是无符号合速率；两者符号语义不同。
+   common/turn 使用 X2（0.5% 一格），不能按整个整数值直接显示为百分比。 */
 function decodeBoatFrame(bytes) {
+  /* 船体v2帧布局：0..5头/版本/类型/长度/标志，6..9序号，10..13 MCU毫秒tick，
+     14..15目标mm/s，16..17实际合速率mm/s，18..19共同推进X2，20..21反馈年龄，
+     22..23斜坡前请求mm/s，24..25差速X2，26..31目标/实际/角差cdeg，
+     32控制模式，33航向标志，34..35 CRC。多字节均小端，角差/目标速度有符号。
+     UNKNOWN_AGE转null表示未知，不能显示成65535ms或误当新鲜零年龄。 */
   const data = normalizeBytes(bytes);
   const hasHeading = data.length === UART4.BOAT_FRAME_SIZE && data[2] === UART4.BOAT_VERSION;
   const legacy = data.length === 28 && data[2] === UART4.VERSION;
@@ -435,6 +444,8 @@ class UART4StreamParser {
     this.resetStats();
   }
 
+  /* 一次网络通知不保证对应一帧；buffer 保留半帧，frames 返回本次所有完整有效帧。
+     版本、消息类型和长度共同决定布局，不能仅凭相同帧长区分船体与 IMU 数据。 */
   push(input) {
     const bytes = normalizeBytes(input);
     const frames = [];
@@ -479,6 +490,9 @@ class UART4StreamParser {
 
       // 电机、参数、新旧RTK、船体与IMU帧均可混合拆包/粘包接收。
       const frameSize = this.buffer[4];
+      /* frameSize只是候选长度，还需同时匹配version/messageType再校验CRC。
+         例如36字节可能是船体或IMU，不能直接按数组长度选择唯一字段表。
+         校验失败时仅移动一个字节再寻头，避免把后面紧跟的正常帧一起丢弃。 */
       if (frameSize !== UART4.FRAME_SIZE &&
           frameSize !== UART4.PARAMETER_FRAME_SIZE && frameSize !== UART4.BOAT_FRAME_SIZE &&
           frameSize !== UART4.IMU_FRAME_SIZE &&

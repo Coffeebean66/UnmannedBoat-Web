@@ -143,7 +143,7 @@
     </nav>
     <section id="deviceSummary" class="vessel-summary" aria-label="当前连接设备" data-state="offline">
       <div class="vessel-summary-heading">当前设备<span id="sourceChip" class="chip">MQTT</span></div>
-      <div class="vessel-emblem"><img src="assets/boat-jnu-preview.png" width="640" height="280" alt="暨南大学双推进器无人船模型" decoding="async"></div>
+      <div class="vessel-emblem"><img src="assets/boat-final-v8-preview.png" width="640" height="280" alt="无人船 V8 双推进器船体模型" decoding="async"></div>
       <strong id="deviceName">未选择无人船</strong><p id="sourceDescription">MQTT 云端 · 只读监测</p>
       <div class="vessel-link-state"><span id="deviceConnectionState" role="status">未连接</span><span class="vessel-link-bars" aria-hidden="true" title="连接状态指示，不代表信号强度"><i></i><i></i><i></i><i></i></span></div>
       <dl><div><dt>有效数据帧</dt><dd id="frameCount">0</dd></div><div><dt>最近更新</dt><dd><time id="deviceLastUpdate">--</time></dd></div><div title="估计 STM32 发出遥测至服务器收到的耗时；双向校时后估算，不含传感器采样。"><dt>船→云延迟</dt><dd id="deviceUplinkLatency">--</dd></div><div title="估计服务器收到遥测到当前浏览器接收的转发耗时，不含船端上报耗时，也不是往返延迟；未校时或缺少时间戳时显示未知。"><dt>转发延迟</dt><dd id="deviceLatency">--</dd></div><div title="船→云估计值加服务器→浏览器转发耗时；两段均有效时显示，不含传感器采样或画面绘制。"><dt>合计延迟（估算）</dt><dd id="deviceTotalLatency">--</dd></div></dl>
@@ -151,7 +151,7 @@
     <div class="sidebar-bottom">
       <div id="sourceSideNote" class="side-note"><span data-icon="radio"></span><div>MQTT 云端监测<p>无人船 / 服务器 / 浏览器</p></div></div>
       <button id="sidebarPlatformSettings" class="sidebar-setting"><span data-icon="settings"></span>平台设置<span data-icon="arrow"></span></button>
-      <div class="sidebar-version">无人船监测 <span>v1.82.0</span></div>
+      <div class="sidebar-version">无人船监测 <span>v1.83.0</span></div>
     </div>
   </aside>
   <div class="app-shell">
@@ -356,7 +356,8 @@
           <div class="viewer-controls"><div class="inline-controls">
             <label class="switch-label"><input type="checkbox" id="animationEnabled" checked><span class="switch-track"></span>动画</label>
             <label class="switch-label"><input type="checkbox" id="waterEnabled" checked><span class="switch-track"></span>水面</label>
-            <label class="quality-label">画质 <select id="quality"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option></select></label>
+            <label class="quality-label">船体画质 <select id="modelQuality" aria-label="船体模型画质"><option value="low">低 · 轻量</option><option value="high">高 · 精细</option></select></label>
+            <label class="quality-label">渲染 <select id="quality" aria-label="渲染质量"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option></select></label>
           </div><div class="button-row"><button id="resetView" class="small-button">复位视角</button><button id="yawZero" class="small-button">偏航归零</button><button id="reloadModel" class="small-button subtle">重载模型</button></div></div>
           <p id="modelStatus" class="viewer-status">正在加载船体模型…</p>
         </article>

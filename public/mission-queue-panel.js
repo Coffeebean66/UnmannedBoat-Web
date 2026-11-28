@@ -2,6 +2,8 @@
 (() => {
   'use strict';
   const $=id=>document.getElementById(id),copy=x=>JSON.parse(JSON.stringify(x));
+  /* 入队时复制完整航线定义；routeIds 保留来源关系，routes 才是任务组可独立编辑的副本。
+     使用深拷贝避免在预览中拖动任务组航点时同时修改原始航线。 */
   const definition=r=>{const {name,speedMps,arrivalRadiusM,loopEnabled,loopCount,points,segments}=r;return copy({name,speedMps,arrivalRadiusM,loopEnabled,loopCount,points,...(segments?{segments}:{})});};
   class MissionQueuePanel {
     constructor(){
@@ -31,6 +33,8 @@
     blank(){return {name:'新任务队列',routeIds:[],routes:[],loopEnabled:false,loopCount:1};}
     canEdit(){const run=this.m.run();return this.m.admin&&!!this.deviceId&&!this.m.busy&&!(run?.active&&run.queue&&run.queue.id===this.queue.id);}
     remember(){if(this.deviceId)this.drafts.set(this.deviceId,{queue:copy(this.queue),dirty:this.dirty});}
+    /* 草稿按设备隔离；切船可恢复本船未保存内容，切账户则清空，避免跨会话残留。
+       这里同步编辑状态，不负责启动、续租或推进服务器上的任务。 */
     sync(){
       const auth=String(window.BoatAuth?.generation);
       if(this.auth!==auth){this.auth=auth;this.deviceId='';this.drafts.clear();this.queue=this.blank();this.dirty=false;this.fill();this.notice('');}
@@ -59,6 +63,9 @@
       return this.m.action(async()=>{try{await fn();}catch(error){if(id===this.deviceId)this.notice(error.name==='AbortError'?'请求超时，请刷新确认操作结果':error.message,true);throw error;}});
     }
     async save(){
+      /* routeIds记录来源，routes提交每一项的完整独立定义，两数组位置一一对应。
+         同一原航线可以多次入队，所以不能只按routeId合并或替换任务组里的所有副本。
+         revision用于拒绝覆盖其他页面刚保存的新版本，成功后才清dirty。 */
       const m=this.m,generation=m.generation,id=this.deviceId,{name,routeIds,routes,loopEnabled,loopCount}=this.queue;
       const data=await m.request('/queue',{method:'POST',body:JSON.stringify({deviceId:id,queue:{name,routeIds,routes,loopEnabled,loopCount},...(this.queue.id?{id:this.queue.id,revision:this.queue.revision}:{})})});
       if(generation!==m.generation)return;
@@ -71,6 +78,8 @@
       if(generation!==m.generation)return;
       m.queues=m.queues.filter(q=>q.id!==queue.id);this.queue=this.blank();this.dirty=false;this.remember();this.fill();this.render();this.notice('任务队列已删除，原航线仍可使用。');
     }
+    /* 执行已保存的队列快照，浏览器关闭后服务器继续处理航线衔接和循环计数。
+       记录模式仅采集副本中的实线航段，航线间转场和循环返回段不参与分段记录。 */
     async execute(action,recordTrack=false){
       if(this.dirty)throw Error('请先保存修改后的任务队列');
       const m=this.m,generation=m.generation;
@@ -81,6 +90,9 @@
       return run;
     }
     render(){
+      /* editingLocked限制正在执行的本组、拖动会话或当前请求期间的改动。
+         启动还需已保存、几何有效、队列完整且服务器存储/状态可用；按钮只是前置提示。
+         运行进度来自m.run，不能根据下拉框当前选中的队列推算船正在执行哪一段。 */
       const m=this.m,q=this.queue,run=m.run(),active=!!run?.active,paused=run?.status==='paused',own=!!run?.queue&&run.queue.id===q.id;
       const locked=m.busy||!m.admin||!this.deviceId,editingLocked=locked||(active&&own)||!!this.preview?.drag;
       const valid=q.routeIds.length>0&&q.routeIds.length<=32&&q.routes?.length===q.routeIds.length&&q.routes.every((r,i)=>r?.points?.length>=2&&!this.preview.geometry(r,i).error)&&Number.isSafeInteger(q.loopCount)&&q.loopCount>=1&&q.loopCount<=999;

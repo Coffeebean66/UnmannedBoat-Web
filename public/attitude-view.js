@@ -3,10 +3,12 @@ class AttitudeView {
   constructor(canvas) {
     this.canvas=canvas;this.visible=true;this.pose=null;this.fresh=false;this.yawOffset=0;
     this.current=[0,0,0,1];this.target=this.current.slice();this.phase=0;
-    this.settings={animation:true,water:true,quality:'medium'};
+    this.settings={animation:true,water:true,quality:'medium',modelQuality:BoatModules.boatModelProfiles.DEFAULT_MODEL_QUALITY};
+    this.models=new Map();this.loadedQuality=null;this.loading=false;
     try{const saved=JSON.parse(localStorage.getItem('boat_web_view_v1'));if(saved){
       for(const key of ['animation','water'])if(typeof saved[key]==='boolean')this.settings[key]=saved[key];
       if(['low','medium','high'].includes(saved.quality))this.settings.quality=saved.quality;
+      if(Object.hasOwn(BoatModules.boatModelProfiles.BOAT_MODELS,saved.modelQuality))this.settings.modelQuality=saved.modelQuality;
     }}catch(_){}
     new ResizeObserver(()=>this.resize()).observe(canvas);
     if(window.IntersectionObserver)new IntersectionObserver(entries=>{
@@ -23,19 +25,38 @@ class AttitudeView {
     this.load();
   }
   status() {
-    document.getElementById('modelStatus').textContent=this.error||
-      (!this.settings.animation?'动画已关闭 · ':!this.fresh?'姿态已暂停 · ':'IMU 实时姿态 · ')+(this.sourceStatus||'等待有效姿态');
+    const selection=document.getElementById('modelQuality');
+    if(selection){selection.value=this.settings.modelQuality;selection.disabled=this.loading;}
+    const model=this.loadedQuality?BoatModules.boatModelProfiles.BOAT_MODELS[this.loadedQuality].label:'';
+    document.getElementById('modelStatus').textContent=this.error||(this.loading?'正在加载'+BoatModules.boatModelProfiles.BOAT_MODELS[this.settings.modelQuality].label+'…':
+      (!this.settings.animation?'动画已关闭 · ':!this.fresh?'姿态已暂停 · ':'IMU 实时姿态 · ')+(this.sourceStatus||'等待有效姿态')+(model?' · '+model:''));
   }
   profile(){return {low:{ratio:1,interval:50,water:125},medium:{ratio:1.5,interval:34,water:84},high:{ratio:2,interval:16,water:50}}[this.settings.quality];}
-  async load() {
+  async load({reload=false}={}) {
     const token=this.loadToken=(this.loadToken||0)+1;
-    this.stop();this.renderer?.dispose();this.renderer=null;this.error='正在加载船体模型…';this.status();
+    const quality=this.settings.modelQuality,profile=BoatModules.boatModelProfiles.BOAT_MODELS[quality];
+    this.loadController?.abort();const controller=this.loadController=new AbortController();
+    this.loading=true;this.error=null;this.status();
+    if(reload)this.models.delete(quality);
     try {
-      const response=await fetch('assets/boat_jnu_motors_v6.glb');if(!response.ok)throw Error('模型文件 HTTP '+response.status);
-      const data=await response.arrayBuffer();if(token!==this.loadToken)return;
-      this.renderer=new BoatModules.boatRenderer.BoatRenderer(this.canvas,BoatModules.glbModel.parseGlb(data));
-      this.error=null;this.resize();this.status();this.schedule(true);
-    } catch(error){if(token===this.loadToken){this.error='3D不可用：'+error.message+'；仍可查看姿态数值';this.status();}}
+      let model=this.models.get(quality);
+      if(!model){
+        const response=await fetch(profile.url,{signal:controller.signal});if(!response.ok)throw Error('模型文件 HTTP '+response.status);
+        const data=await response.arrayBuffer();if(token!==this.loadToken)return;
+        model=BoatModules.glbModel.parseGlb(data);this.models.set(quality,model);
+      }
+      if(token!==this.loadToken)return;
+      // 新版本完成解析和GPU初始化后再释放旧模型；失败时保留可用船体及观察视角。
+      const next=new BoatModules.boatRenderer.BoatRenderer(this.canvas,model),previous=this.renderer;
+      if(previous){next.cameraYaw=previous.cameraYaw;next.cameraPitch=previous.cameraPitch;}
+      this.stop();this.renderer=next;previous?.dispose();this.loadedQuality=quality;
+      this.loading=false;this.error=null;this.persist();this.resize();this.status();this.schedule(true);
+    } catch(error){if(token===this.loadToken){
+      this.loading=false;
+      if(this.renderer){this.settings.modelQuality=this.loadedQuality;this.persist();this.error=profile.label+'加载失败：'+error.message+'；保留当前船体';this.schedule(true);}
+      else this.error='3D不可用：'+error.message+'；仍可查看姿态数值';
+      this.status();
+    }}finally{if(token===this.loadToken)this.loadController=null;}
   }
   setTelemetry(display) {
     this.sourceStatus=display.status;
@@ -70,12 +91,17 @@ class AttitudeView {
     this.schedule(true);
   }
   configure(key,value) {
+    if(key==='modelQuality'){
+      if(!Object.hasOwn(BoatModules.boatModelProfiles.BOAT_MODELS,value))return;
+      this.settings.modelQuality=value;return this.load();
+    }
     this.stop();this.settings[key]=value;
     if(key==='animation'&&value)this.catchUp();
     if(key==='quality')this.resize();else this.schedule(true);
     this.status();
-    try{localStorage.setItem('boat_web_view_v1',JSON.stringify(this.settings));}catch(_){}
+    this.persist();
   }
+  persist(){try{localStorage.setItem('boat_web_view_v1',JSON.stringify(this.settings));}catch(_){}}
   yawZero() {
     if(!this.fresh||!this.pose||!this.settings.animation)return;
     this.relative=!this.relative;this.yawOffset=this.relative?this.pose.yaw:0;

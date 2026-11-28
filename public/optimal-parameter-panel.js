@@ -42,7 +42,12 @@ class OptimalParameterPanel {
     };
   }
   inputs(){return document.querySelectorAll('#optimalParameterFields input');}
+  /* 用户输入的是带物理单位的小数，协议传输的是定点整数；各字段 scale 单独定义。
+     先检查缩放后的精度和范围，避免静默截断小数导致网页显示值与船端使用值不同。 */
   form(){
+    /* 例：时间常数字段scale=1000，输入2.5s编码2500；权重scale=100，输入1.25编码125。
+       空字符串不能让Number('')变成合法零；不满足协议精度的小数也直接报错。
+       fill是相反换算，确认响应的整数值才是判断是否与设备一致的依据。 */
     const values={};
     this.inputs().forEach(input=>{const f=this.config.fields.find(f=>f.key===input.dataset.optimalKey),n=Number(input.value),v=n*f.scale;
       values[f.key]=input.value.trim()===''||!Number.isFinite(v)||Math.abs(v-Math.round(v))>1e-6?NaN:Math.round(v);});
@@ -56,6 +61,8 @@ class OptimalParameterPanel {
     if(!preserveDraft){this.localDraft=null;this.inputs().forEach(el=>el.value='');}
     this.status('点击“读取LQR参数”获取当前船的实际配置');this.updateButtons();
   }
+  /* 算法选择与在线调参能力分开判断：能切换 LQR 的旧固件未必支持参数读写。
+     只按船端已确认算法展示面板，不按用户尚未提交的下拉框选项提前切换。 */
   setContext(algorithm,supported){
     this.box.hidden=algorithm!==1;this.supported=!!supported;
     document.getElementById('optimalParameterUnsupported').hidden=this.supported;
@@ -71,6 +78,8 @@ class OptimalParameterPanel {
     for(const id of ['copyOptimalParameters','exportOptimalParameters'])document.getElementById(id).disabled=busy||!draft;
     document.querySelectorAll('#optimalPresets button').forEach(el=>el.disabled=busy||(el.dataset.action==='save'?!draft:!ready||!this.confirmed||!this.slots[Number(el.dataset.slot)]));
   }
+  /* 与通用参数面板共用 owner.busy，避免两套表单同时向同一船发送参数事务。
+     返回后再次核对设备/账户；不确定的写入结果转为草稿，重新读取后才能保存 Flash。 */
   async command(kind,preset){
     window.BoatAuth.assertManage();
     if(this.owner.busy||this.link.pending)throw Error('请等待当前参数操作完成');
@@ -90,6 +99,8 @@ class OptimalParameterPanel {
       const frame=await this.link.request(kind,values);
       if(!current())throw Error('设备或账户已变化，请重新读取LQR参数');
       if(this.valid(frame.parameters))this.confirmed={...frame.parameters};
+      /* status=6表示模型求解失败，船端保留旧参数；不是网页解包失败或MQTT未连上。
+         status=5表示保存时配置已变化；应重新读取，而不是继续拿旧confirmed反复保存。 */
       const errors={1:'LQR参数超出允许范围，原配置保留',2:'固件不支持LQR参数命令',3:'请结束任务和驾驶接管，保持零指令、两路反馈正常且停稳满1秒后重试',
         4:'Flash保存失败，当前运行配置仍有效',5:'船端LQR配置已变化，请重新读取后确认保存',6:'模型无法求得稳定增益，原配置保留，请调整模型或权重'};
       if(frame.status!==0)throw Object.assign(Error(errors[frame.status]||'设备返回未知状态'),{status:frame.status});
@@ -132,6 +143,9 @@ class OptimalParameterPanel {
     }
   }
   exportText(){
+    /* 导出以当前完整表单为准，并标明是否等于最近设备确认值。
+       协议yawGain使用0.01°/s，编译宏OPTIMAL_YAW_GAIN_RAD_S使用rad/s，导出时单独换算。
+       导出文本不会写设备、Flash或服务器，也不包含“上电默认选择LQR”的设置。 */
     if(!this.confirmed&&!this.localDraft)throw Error('请先读取LQR参数');
     const values=this.form(),active=!!this.confirmed&&this.config.fields.every(f=>values[f.key]===this.confirmed[f.key]);
     const macros=['OPTIMAL_SPEED_GAIN_MPS','OPTIMAL_SPEED_TAU_S','OPTIMAL_SPEED_Q_ERROR','OPTIMAL_SPEED_Q_INTEGRAL','OPTIMAL_SPEED_R_INPUT',

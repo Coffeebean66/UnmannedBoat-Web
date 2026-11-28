@@ -126,6 +126,8 @@ class CloudBridge extends EventEmitter {
     if(!connected)for(const device of this.devices.values()){device.live=false;device.capability=null;device.fleetTelemetry=null;device.uplinkClock.reset();this.cancelParameters(device.id,503,'云端连接已断开，参数结果未知，请读取确认');}
     this.emit('state',{brokerConnected:connected,device:null});
   }
+  // Broker连通与单船在线分开：在线必须同时有非离线状态和近期真实遥测。
+  // 这里只导出允许展示的字段，不把MQTT凭据、参数token或连接对象传给前端。
   snapshot(device){
     return {id:device.id,online:!!(this.brokerConnected&&device.live&&device.status!=='offline'&&
       device.lastReceivedAt!==null&&this.now()-device.lastReceivedAt<=this.staleMs),
@@ -152,6 +154,8 @@ class CloudBridge extends EventEmitter {
     const device={id,lastReceivedAt:null,status:'unknown',lastStatusAt:null,live:false,announcedOnline:false,announcedParametersReady:false,capability:null,consumedToken:null,fleetTelemetry:null,video:null,uplinkClock:new UplinkClock()};
     this.devices.set(id,device);return device;
   }
+  // 按主题类型分流。只有合法实时telemetry更新测量时间；能力、视频地址和控制ACK
+  // 都不能让一艘停止上报遥测的船持续显示在线，也不能伪造新的导航样本。
   acceptMessage(topic,payload,packet={}){
     if(this.stopped||!this.enabled||!this.brokerConnected||typeof topic!=='string'||!Buffer.isBuffer(payload))return false;
     const parts=topic.split('/');
@@ -225,6 +229,9 @@ class CloudBridge extends EventEmitter {
         return !!(device&&this.snapshot(device).online&&device.uplinkClock.accept(payload,this.monotonicNow()));
       }
       const value=parameters.response(payload),pending=this.pendingParameters.get(parts[1]);
+      /* 参数匹配需要同一船、一次性token、能力包uptime、内部requestSequence及响应类别。
+         只匹配序号不足以隔离重连前的回复；只匹配56字节长度也会混淆PID和LQR响应。
+         错误诊断只附加到当前pending，不将坏CRC或错类型报文作为设备确认。 */
       if(pending){const problem=parameters.responseProblem(payload,pending);if(problem)pending.responseProblem=problem;}
       if(!value||!pending||value.token!==pending.token||value.uptimeMs!==pending.uptimeMs||value.sequence!==pending.sequence)return false;
       if((pending.kind.startsWith('optimal')?'optimal':pending.kind==='algorithm'?'algorithm':'parameters')!==value.kind)return false;
@@ -257,6 +264,8 @@ class CloudBridge extends EventEmitter {
     this.firmwareLocks.add(id);this.emit('state',this.state(id));
   }
   releaseFirmware(id){if(this.firmwareLocks.delete(id))this.emit('state',this.state(id));}
+  // 按设备ID持有的共享互斥：网页驾驶、服务器任务及上位机接管共用它，
+  // 参数/OTA检查同一个集合，避免各模块只检查自己的局部busy状态。
   claimControl(id){
     if(!DEVICE_ID.test(id)||!this.devices.has(id))throw Object.assign(Error('无人船不存在'),{status:404});
     if(this.controlLocks.has(id)||this.firmwareLocks.has(id)||this.pendingParameters.has(id))throw Object.assign(Error('该船正在驾驶、调参或升级，请等待操作完成'),{status:409});
@@ -284,7 +293,13 @@ class CloudBridge extends EventEmitter {
     const problem=this.pendingParameters.get(id)?.responseProblem;
     this.finishParameters(id,Object.assign(Error(message+(problem?'；本次LQR响应被拒绝：'+problem:'')),{status}));
   }
+  // 每船只允许一个参数事务，组装BPC1时消费一次设备能力token。
+  // HTTP或MQTT发送完成不结束事务，只有匹配当前token/序号的有效设备响应才完成。
   requestParameters(id,kind,values,{signal}={}){
+    /* 返回Promise<Buffer>，内容是设备原始56字节响应，交API以Base64返回或任务层解码。
+       本方法只接收结构化kind/values，由服务器编码BPC1；浏览器不能指定任意MQTT负载。
+       每船一个pending，维护锁与驾驶锁互斥；不同设备各自有token与事务，可并行请求。
+       signal取消的是服务器等待，不会撤销已经到达STM32的RAM写入或Flash操作。 */
     try{parameters.validateOperation(kind,values);}catch(error){return Promise.reject(Object.assign(error,{status:400}));}
     if(typeof id!=='string'||!DEVICE_ID.test(id))return Promise.reject(Object.assign(Error('设备编号不正确'),{status:400}));
     const device=this.devices.get(id);
@@ -300,6 +315,8 @@ class CloudBridge extends EventEmitter {
     const sequence=this.parameterSequence=(this.parameterSequence+1)>>>0,cap=device.capability;
     const payload=parameters.envelope(cap.token,cap.uptimeMs,parameters.commandFrame(kind,sequence,values));
     device.consumedToken=cap.token;
+    /* 发送前就消费本次token；发送失败/超时也不自动退票重用，避免同一命令被再次执行。
+       pending保存旧token专门匹配本次响应，设备发布的新token供下一次显式操作使用。 */
     return new Promise((resolve,reject)=>{
       const pending={resolve,reject,sequence,kind,algorithm:values?.algorithm,token:cap.token,uptimeMs:cap.uptimeMs,signal,timer:null,onAbort:()=>this.cancelParameters(id,409,'登录或连接已变化，参数结果未知，请读取确认')};
       this.pendingParameters.set(id,pending);signal?.addEventListener('abort',pending.onAbort,{once:true});

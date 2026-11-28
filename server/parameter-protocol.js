@@ -29,7 +29,12 @@ function capability(payload){
     if('optimalParameters'in value&&(value.optimalParameters!==1||!('algorithm'in value)))return null;
     return {token:value.token,uptimeMs:value.uptimeMs,...('algorithm'in value?{algorithm:value.algorithm,lqr:value.lqr}:{}),...('optimalParameters'in value?{optimalParameters:1}:{})};}catch(_){return null;}
 }
+// PID、算法切换与LQR参数复用56字节信封但有不同消息类型，按kind明确选择编码器。
+// LQR响应不能由普通0x90参数响应替代，外层服务器序号仍用于关联这一次请求。
 function commandFrame(kind,sequence,values){validateOperation(kind,values);return Buffer.from(kind.startsWith('optimal')?optimal.command(kind,sequence,values):kind==='algorithm'?algorithms.command(sequence,values.algorithm):kind==='read'?P.encodeParameterReadRequest(sequence):kind==='flash'?P.encodeParameterSaveRequest(sequence,values):P.encodeParameterWriteRequest(sequence,values));}
+/* BPC1外壳固定16字节：0..3 magic，4..11八字节token，12..15设备能力tick（小端）。
+   后接完整56字节参数帧，总计72字节；内层请求序号位于整体22..25。
+   外壳隔离当前设备会话，内层类型/CRC/序号负责布局完整性及本次操作匹配。 */
 function envelope(token,uptimeMs,frame){const result=Buffer.alloc(72);result.write('BPC1',0,'ascii');Buffer.from(token,'hex').copy(result,4);result.writeUInt32LE(uptimeMs,12);frame.copy(result,16);return result;}
 // 仅为本次事务保留诊断，不接纳坏帧，也不保存令牌或原始报文到日志。
 function responseProblem(payload,pending){
@@ -44,6 +49,9 @@ function timeoutMessage(pending){
     '；请核对船端固件、服务器和网页版本是否配套，结果未知，请读取确认后再试';
 }
 function response(payload){
+  /* 此函数验证并分类报文，不在此判断“是否是当前等待的响应”。
+     调用方还必须比较token/uptimeMs/sequence/kind；status非0也可是一份合法拒绝响应。
+     返回frame复制内容，防止上游复用接收Buffer后改变已确认的事务结果。 */
   if(!Buffer.isBuffer(payload)||payload.length!==72||payload.toString('ascii',0,4)!=='BPC1')return null;
   const frame=payload.subarray(16),decoded=optimal.response(frame)||algorithms.response(frame)||P.decodeParameterFrame(frame);if(!decoded)return null;
   // 错误响应也必须带合法当前参数；状态交给调用方显示，不伪装成写入成功。

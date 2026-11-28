@@ -4,6 +4,8 @@ const TOKEN=/^[a-f0-9]{16}$/,ZERO='0000000000000000';
 const validToken=value=>typeof value==='string'&&TOKEN.test(value);
 const ACTION=Object.freeze({acquire:1,input:2,release:3,stop:4,host_enable:5,host_disable:6});
 const isU32=value=>Number.isInteger(value)&&value>=0&&value<=0xffffffff;
+// 这里只检查协议范围；是否停稳、有无权限、能否抢占控制源由API/服务和STM32分层判断。
+// throttle/turn是千分比输入，targetHeading是0.01度真北角，均不是界面显示的浮点单位。
 function controls(value){
   if(!value||!Number.isInteger(value.mode)||value.mode<0||value.mode>2||
     !Number.isInteger(value.throttle)||Math.abs(value.throttle)>1000||
@@ -13,6 +15,8 @@ function controls(value){
     throw Object.assign(Error('驾驶模式、运动量或目标航向超出范围'),{status:400});
   return value;
 }
+// BDC1固定40字节：magic4 + token8 + tick4 + lease8 + seq4 + 动作/模式2 + 输入6 + 标志4。
+// 显式按小端写整数，避免依赖Buffer/结构体默认布局；服务器只发送允许的动作编号。
 function command({token,uptimeMs,leaseId,sequence,action,...input}){
   controls(input);
   if(!validToken(token)||token===ZERO||!validToken(leaseId)||leaseId===ZERO||!isU32(uptimeMs)||!isU32(sequence)||!Object.hasOwn(ACTION,action))throw Error('Invalid BDC1 command');
@@ -21,6 +25,8 @@ function command({token,uptimeMs,leaseId,sequence,action,...input}){
   packet.writeInt16LE(input.throttle,30);packet.writeInt16LE(input.turn,32);packet.writeUInt16LE(input.targetHeading,34);
   packet[36]=input.testMode?1:0;return packet;
 }
+// 非保留的船端状态才可作为ACK，是否retain由CloudBridge先检查。
+// hostControl是新固件可选扩展：enabled表示已接管，valid只表示串口目标当前有效。
 function status(payload){
   if(!Buffer.isBuffer(payload)||payload.length>=448)return null;
   try{

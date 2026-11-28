@@ -44,6 +44,8 @@ function distanceMeters(a, b) {
 
 // 轨迹只在本次首页会话内保留，不写入手机预设、单片机 RAM 或 Flash。
 class BoatTrack {
+  /* project 决定折线输出坐标；网页传入 WGS84 原值，再由统一地图层适配底图。
+     距离筛选仍使用未投影坐标，不能把底图偏移或旋转当作真实船舶位移。 */
   constructor(project = wgs84ToGcj02) {
     this.project = project;
     this.active = false;
@@ -99,6 +101,8 @@ class BoatTrack {
     this.lastRawPoint = null;
   }
 
+  /* active 是本页追踪开关，不影响服务器后台采集或任务分段记录。
+     只在新增/裁剪采样点时更新 revision，页面据此决定是否重建折线图层。 */
   record(raw, now, fixFresh) {
     if (!this.active) return false;
     const point = fixFresh && raw && this.project(raw.latitude, raw.longitude);

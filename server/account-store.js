@@ -66,6 +66,8 @@ async function hashCredential(prehash){
   const salt=crypto.randomBytes(16),key=await derive(prehash,salt);
   return {scheme:'scrypt-sha256-v1',salt:salt.toString('hex'),key:key.toString('hex')};
 }
+// 磁盘中的credential是带盐scrypt结果，环境变量初始账户只用于未建立持久库的阶段。
+// 比较使用定长派生值，业务层不能把密码明文或哈希字段放入用户列表响应。
 async function verifyCredential(user,password){
   const prehash=digest(password);
   if(user?.passwordHash)return crypto.timingSafeEqual(prehash,user.passwordHash);
@@ -75,6 +77,8 @@ async function verifyCredential(user,password){
   return !!user&&crypto.timingSafeEqual(candidate,Buffer.from(c.key,'hex'));
 }
 
+// 先写独立临时文件并sync，再核对旧文件指纹和本次授权，最后原子替换。
+// expectedToken用于发现外部改库；commit负责同步内存/撤销旧会话，不能先回成功再慢慢保存。
 async function saveAccounts(file,value,expectedToken,{authorize,commit}){
   validateStore(value);const directory=path.dirname(file),temporary=path.join(directory,'.accounts.'+crypto.randomBytes(12).toString('hex')+'.tmp');
   let handle;

@@ -77,6 +77,8 @@ class ParameterPanel {
   }
   fill(values) {this.inputs().forEach(el=>el.value=String(values[el.dataset.key]));}
   matches(values) {return this.confirmed&&this.keys.every(k=>values[k]===this.confirmed[k]);}
+  /* confirmed 只保存当前设备实际确认的值，localDraft 保存尚未确认的表单内容。
+     连接变化可保留草稿供导出，但必须撤销 confirmed，禁止把旧设备确认用于新设备。 */
   reset(preserveDraft=false) {
     this.optimalPanel?.reset(preserveDraft);
     if(preserveDraft&&this.confirmed){try{this.localDraft=this.form();}catch(_){this.localDraft={...this.confirmed};this.fill(this.localDraft);}}
@@ -139,7 +141,13 @@ class ParameterPanel {
       throw error;
     }finally{this.busy=false;this.updateButtons();}
   }
+  /* 写入运行参数与保存 Flash 是两个独立操作：前者立即生效，后者断电后仍保留。
+     保存前要求表单等于设备确认值，避免把尚未写入的草稿误认为已持久化。 */
   async command(kind, preset) {
+    /* kind=read读取、write应用RAM、flash持久化；preset可覆盖表单作为本次发送值。
+       操作全程以generation绑定当前船，忙状态只管界面串行化，真正事务由link维护。
+       confirmed是最近设备响应中的实际值，status非0时也可能返回原有效配置。
+       超时/断线的uncertain不等于设备拒绝，保留草稿并撤销确认资格，读取后再决定重试。 */
     window.BoatAuth?.assertManage();
     if(this.link.readOnly)throw Error(this.link.parameterReadOnlyReason||'当前设备只读，请检查管理员权限与设备状态');
     if(this.busy)throw Error('请等待当前操作完成');
@@ -159,6 +167,8 @@ class ParameterPanel {
       if(generation!==this.link.generation||(window.BoatAuth&&!window.BoatAuth.canManage))throw Error('连接已切换，请重新读取设备参数');
       const valid=this.valid(frame.parameters);
       if(valid&&[0,1,3,4,5].includes(frame.status))this.confirmed={...frame.parameters};
+      /* 拒绝响应可帮助同步设备真实值，但成功提示必须同时满足status=0和参数组完整。
+         Flash失败只说明持久化未确认，之前成功写入RAM的参数仍可能正在使用。 */
       const errors={
         1:'参数被拒绝：超出设备安全范围',2:'设备不支持当前参数命令，请核对固件',
         3:'请将 CH6 切到低档，等待两路停止且反馈正常满1秒后重试',
@@ -206,6 +216,9 @@ class ParameterPanel {
     });
   }
   async actSlot(i,action) {
+    /* 三个slot只存当前浏览器localStorage：save=保存草稿，use=明确写入当前船RAM。
+       “一键使用”先确保读取过当前设备，再走同一write事务，不自动执行Flash擦写。
+       因此本地预设、设备运行值、设备掉电存档是三个独立层次。 */
     if(this.busy)throw Error('请等待当前参数操作完成');
     if(action==='save') {
       if(!this.confirmed&&!this.localDraft)throw Error('请先读取设备参数');

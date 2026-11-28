@@ -35,6 +35,8 @@
   };
   const icon=name=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+(paths[name]||paths.activity)+'"/></svg>';
   function decorate(root=document){root.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));}
+  /* HTML/CSS 读取 data-theme，Canvas/地图通过 boat-theme-change 重新获取配色。
+     主题偏好仅存浏览器；本地存储不可用时仍先完成本次切换。 */
   function setTheme(theme,options={}) {
     if(theme!=='dark'&&theme!=='light')return;
     const apply=()=>{
@@ -70,6 +72,8 @@
   updateClock();const clockTimer=setInterval(updateClock,1000);
   window.addEventListener('pagehide',()=>clearInterval(clockTimer),{once:true});
   const dialogs=['settingsDialog','platformSettingsDialog'].map(id=>document.getElementById(id)).filter(Boolean);
+  /* 原生 dialog 在浏览器顶层渲染；把全局提示挂到当前弹窗内，避免被遮罩覆盖。
+     多处弹窗共用同一个 toast，关闭弹窗后再移回页面，不创建重复提示节点。 */
   const syncModal=()=>{
     const dialog=dialogs.find(item=>item.open);
     document.documentElement.classList.toggle('modal-open',!!dialog);

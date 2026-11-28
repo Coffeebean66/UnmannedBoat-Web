@@ -21,6 +21,8 @@ const {createStartupSettingsApi}=require('./server/startup-settings-api');
 const {version:packageVersion}=require('./package.json');
 const ROOT=path.join(__dirname,'public');
 const MIME={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.glb':'model/gltf-binary','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon','.txt':'text/plain; charset=utf-8'};
+/* 每个服务只创建一个实例：所有网页会话共享同一份设备目录、任务及互斥锁。
+ * 测试可注入bridge/options，生产配置从env进入；HTTP请求本身不会新建MQTT连接。 */
 function createServer({root=ROOT,key,cert,env=process.env,cloud,cloudOptions={},apiOptions={},updateOptions={},accountOptions={},mapOptions={},mqttAdminOptions={},videoMediaOptions={},videoRecordingOptions={},videoSourceOptions={},cameraOptions={},firmwareOptions={},controlOptions={},missionOptions={},driverLayoutOptions={},gamepadHapticsOptions={},startupOptions={}}={}) {
   const base=fs.realpathSync(root);
   const contentSecurityPolicy=getVideoContentSecurityPolicy(MAP_CONTENT_SECURITY_POLICY,env);
@@ -54,6 +56,7 @@ function createServer({root=ROOT,key,cert,env=process.env,cloud,cloudOptions={},
     if(pathname.includes('\0')||pathname.includes('\\')||pathname.split('/').some(x=>x==='..'||x.startsWith('.')))return fail(403,'Forbidden');
     try{
       const url=new URL(req.url||'/','http://localhost');
+      // API模块返回true表示已接管请求，并自行检查权限/同源；全部未命中才尝试静态资源。
       if(await mapApi.handle(req,res,url))return;
       if(await accounts.handle(req,res,url))return;
       if(await driverLayoutApi.handle(req,res,url))return;
@@ -93,6 +96,7 @@ function createServer({root=ROOT,key,cert,env=process.env,cloud,cloudOptions={},
     } catch(error){fail(error.code==='ENOENT'||error.code==='ENOTDIR'?404:500,error.code==='ENOENT'?'Not found':'File unavailable');}
   };
   const server=key&&cert?https.createServer({key,cert},handler):http.createServer(handler);
+  // 关HTTP监听之外，还要清理任务、驾驶、媒体租约及后台写盘，避免留下独立计时器。
   const originalClose=server.close.bind(server);
   server.close=(callback)=>{const missionsClosed=missionApi.close();controlApi.close();firmwareApi.close();const cameraClosed=cameraApi.close();const recordingClosed=videoRecordingApi.close();const mediaClosed=videoMediaApi.close();const sourcesClosed=videoSourceApi.close();const layoutClosed=driverLayoutApi.close();const hapticsClosed=gamepadHapticsApi.close();const startupClosed=startupApi.close();mqttDeviceApi.close();mapApi.close();accounts.close();updateApi.close();api.close();const historyClosed=bridge.stop();return originalClose((...args)=>{Promise.allSettled([missionsClosed,cameraClosed,mediaClosed,recordingClosed,sourcesClosed,historyClosed,layoutClosed,hapticsClosed,startupClosed]).then(()=>callback?.(...args));});};
   server.boatCloud=bridge;server.boatCloudApi=api;server.boatUpdateApi=updateApi;server.boatRelease=current;server.boatAccounts=accounts;

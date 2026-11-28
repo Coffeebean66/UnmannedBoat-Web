@@ -21,6 +21,8 @@ class ControlService {
   cap(id){const value=this.caps.get(id),age=value?this.now()-value.receivedAt:-1;return age>=0&&age<=this.capabilityFreshMs?value:null;}
   live(id){const value=this.bridge?.get?.(id),age=value?this.now()-value.lastReceivedAt:-1;return !!(value?.online&&age>=0&&age<=1000);}
   own(job,owner,clientId){return !!job&&job.owner===owner&&job.clientId===clientId;}
+  // 给当前浏览器生成视图：其他会话可知道船已被占用，但拿不到其leaseId。
+  // ready同时受船端实时能力、遥测和维护互斥约束，不能只看MQTT已连接。
   snapshot(id,owner='',clientId=''){
     const cap=this.cap(id),job=this.jobs.get(id),owned=this.own(job,owner,clientId),supported=!!cap;
     const active=!!(cap&&this.live(id)&&cap.state===1),available=!this.closed&&this.bridge?.enabled&&this.bridge?.brokerConnected&&this.bridge?.controlSubscribed&&this.live(id);
@@ -34,6 +36,8 @@ class ControlService {
       testSupported:!!cap&&Object.hasOwn(cap,'testMode'),testMode:cap?.testMode===true,
       sequence:cap?.sequence??0,clientSequence:owned?job.lastBrowserSequence:0,...(owned?{leaseId:job.leaseId}:{}),timeoutMs:500};
   }
+  // 收到STM32状态才推进接管/停船事务；publish成功只表示数据进入网络发送路径。
+  // token对应设备连接代次，leaseId对应控制会话，sequence区分这次会话内的新旧输入。
   accept({deviceId,payload}){
     if(this.closed||!DEVICE.test(deviceId||''))return;
     const value=P.status(payload);if(!value)return;
@@ -76,7 +80,15 @@ class ControlService {
   assertReady(id){
     if(this.closed||!this.bridge?.enabled||!this.bridge?.brokerConnected||!this.bridge?.controlSubscribed||!this.live(id)||!this.cap(id))throw fault(503,'驾驶通道未就绪，请检查固件、实时遥测和 MQTT 主题权限');
   }
+  // owner绑定登录会话，clientId再区分同一账户的多个浏览器/标签页。
+  // 零输入申请成功后仍处于acquiring，只有匹配硬件ACK才允许后续运动输入。
   acquire(id,owner,clientId,input,{source='browser'}={}){
+    /**
+     * id确定船，owner绑定登录会话，clientId区分标签页，leaseId由服务器为本次接管生成。
+     * 先占该船共享控制锁，再发零输入acquire；Promise保持等待，accept收到匹配状态才完成。
+     * jobs按deviceId隔离，不能同船两份租约，但不同船可以各自独立驾驶/执行任务。
+     * source只区分浏览器与服务器任务的调度策略，不替代账户鉴权或船端停稳校验。
+     */
     this.assertClient(id,owner,clientId);P.controls(input);
     if(input.throttle!==0||input.turn!==0)throw fault(400,'接管时运动输入必须归零');
     this.assertReady(id);const cap=this.cap(id);
@@ -89,6 +101,8 @@ class ControlService {
     this.send(job,'acquire',input).catch(()=>this.stopJob(job,'stop',fault(503,'接管指令发送失败，已取消操控')));
     return promise;
   }
+  // 只读目标页不返回token/lease；读取状态不刷新设备或目标的年龄。
+  // 加上状态包在服务器停留的时间，避免把旧的valid=true再次包装成新鲜目标。
   hostSnapshot(id){
     const cap=this.cap(id),host=cap?.hostControl,live=this.live(id);
     const available=!this.closed&&this.bridge?.enabled&&this.bridge?.brokerConnected&&this.bridge?.controlSubscribed&&live&&!!cap;
@@ -99,6 +113,8 @@ class ControlService {
       message:!available?'等待船端实时状态':!host?'当前固件不支持上位机控制，请先更新单片机固件':busy?'等待单片机确认控制源切换':cap.state===3?(host.valid?'上位机正在控制，遥控器与网页驾驶已屏蔽':REASONS[cap.reason]||'上位机已启用，等待有效目标'):'上位机控制未启用',
       hostControl:host?{...host,ageMs:age,valid:live&&host.valid&&age<host.timeoutMs}:null};
   }
+  // hostOperations仅保存“切换正在等ACK”的短事务，不为本地上位机建立网页心跳。
+  // 开启使用新标识；关闭沿用船端当前标识并递增序号，防止旧关闭包撤销新接管。
   setHostControl(id,enabled){
     if(!DEVICE.test(id||'')||typeof enabled!=='boolean')throw fault(400,'无人船或上位机开关格式不正确');
     this.assertReady(id);const cap=this.cap(id);
@@ -125,6 +141,11 @@ class ControlService {
     error?operation.reject(error):operation.resolve(this.hostSnapshot(operation.id));
   }
   command(id,owner,clientId,leaseId,sequence,action,input){
+    /* 两层序号：传入sequence是浏览器/任务调用序号，job.sequence是发往STM32的包序号。
+       后者还包含接管重试与停止包，不能要求两层数值相等，只要求各自严格前进。
+       本方法接受input后即返回服务器快照，不逐条等待该input的硬件ACK；
+       船端控制状态新鲜度由accept/cap持续核对，接管和停船确认则单独追踪。
+       状态GET从不写lastInputAt，只有当前所有者的新运动输入才能维持租约。 */
     this.assertClient(id,owner,clientId);P.controls(input);
     const job=this.jobs.get(id);
     if(!this.own(job,owner,clientId)||leaseId!==job.leaseId)throw fault(409,'操控租约已失效或属于其他浏览器');
@@ -144,7 +165,12 @@ class ControlService {
     }else this.stopJob(job,action);
     return {accepted:true,...this.snapshot(id,owner,clientId)};
   }
+  // 将最近设备tick按服务器经过的时间外推，而不是把Unix时间戳发给STM32。
+  // 运动输入由调用方提供当前值；接管重试只能发送新鲜零输入，不能重放旧油门。
   send(job,action,input){
+    /* uptimeMs属于设备HAL tick域：最近设备tick+服务器经过时间，再模2^32编码。
+       不可直接写Date.now，Unix毫秒与STM32上电毫秒无共同零点，会被船端窗口拒绝。
+       发送结果只说明MQTT库接受/发出；实际是否执行取决于后续匹配的船端状态。 */
     if(this.jobs.get(job.id)!==job)return Promise.reject(fault(409,'驾驶租约已释放'));
     const cap=this.cap(job.id);
     if(!cap||cap.token!==job.token)return Promise.reject(fault(503,'船端驾驶状态已过期'));
@@ -157,6 +183,8 @@ class ControlService {
     return this.bridge.publishControl(job.id,P.command({token:job.token,uptimeMs,leaseId:job.leaseId,sequence,action,...input}));
   }
   stopJob(job,action='stop',error){
+    /* stopping保留租约与共享锁直到确认或截止时间，不能一发零输入就允许别人抢船。
+       重复调用不再生成新停止事务，避免多个失败回调互相覆盖停止原因/序号。 */
     if(this.jobs.get(job.id)!==job||job.status==='stopping')return;
     job.lastError=error;
     job.status='stopping';job.stopAt=this.now();
@@ -171,7 +199,14 @@ class ControlService {
   }
   releaseOwner(owner){for(const job of this.jobs.values())if(job.owner===owner)this.stopJob(job,'stop',fault(401,'登录会话已失效，已停船'));}
   cancelAcquire(id,owner,clientId){const job=this.jobs.get(id);if(this.own(job,owner,clientId))this.stopJob(job,'stop',fault(409,'浏览器连接已关闭，已取消接管'));}
+  // 设备500ms看门狗、服务器输入超时和接管ACK等待是三个不同门限。
+  // ACK等待可以比输入期限长；已经active的网页租约则不能因轮询状态而自动续命。
   refresh(){
+    /* 此定时器只监管，不持续重放非零推力：
+       - acquiring等待真实ACK，任务可重发当前新鲜零输入以等停稳许可；
+       - active等待调用方按时提交新输入，过期转stopping；
+       - stopping等待设备确认，超时回收服务端租约但不伪造stopConfirmed。
+       HOST开关操作超时只报告结果未知，本地串口控制不会由网页定时器自动关闭。 */
     if(this.closed)return;
     const now=this.now();
     for(const operation of this.hostOperations.values())if(now-operation.startedAt>=this.ackTimeoutMs)

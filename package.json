@@ -1,6 +1,6 @@
 {
   "name": "unmanned-boat-monitor-web",
-  "version": "1.82.0",
+  "version": "1.83.0",
   "private": true,
   "engines": {
     "node": ">=18"
@@ -21,6 +21,7 @@
     "test:startup:browser": "node tests/startup-browser.cjs",
     "test:theme:browser": "node tests/theme-browser.cjs",
     "test:host:browser": "node tests/host-control-browser.cjs",
+    "test:model:browser": "node tests/boat-quality-browser.cjs",
     "test:amap:browser": "node tests/amap-browser.cjs",
     "test:rotation:browser": "node tests/map-rotation-browser.cjs",
     "test:satellite:browser": "node tests/satellite-browser.cjs",

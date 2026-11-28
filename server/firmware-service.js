@@ -36,6 +36,8 @@ class FirmwareService {
         receivedBytes: job.receivedBytes, progress: Math.floor(job.receivedBytes * 100 / job.size), error: job.error,
         startedAt: job.startedAt, updatedAt: job.updatedAt, targetSlot: job.targetSlot || null, cancelable: ACTIVE.has(job.state) && !job.commitSent } : null };
   }
+  // 新bootId、匹配镜像摘要和A/B确认状态才证明安装成功；进度100%只说明分块已传完。
+  // 回滚是独立结果，不把“设备重新上线但仍运行旧区”显示为新固件升级成功。
   acceptCapability({ deviceId, payload, retained } = {}) {
     if (this.closed || retained || typeof deviceId !== 'string' || !DEVICE.test(deviceId)) return false;
     const cap = protocol.capability(payload); if (!cap) return false;
@@ -66,6 +68,9 @@ class FirmwareService {
     pending.finish(null, ack); return true;
   }
   start(id, name, image, options = {}) {
+    /* 普通.bin与A/B .boatota先由selectImage按设备能力选出实际待写镜像。
+       A/B只选当前未运行区，不把两份镜像全部写到活动区；随后签名绑定当前能力信息。
+       claimFirmware占该船共享维护锁，queued只是任务建立，尚不能说明设备开始擦写。 */
     if (this.closed || !this.key) throw fault(503, '服务器尚未配置OTA密钥');
     if (typeof id !== 'string' || !DEVICE.test(id)) throw fault(400, '设备编号不正确');
     if (!options || typeof options !== 'object' || Array.isArray(options) || Object.hasOwn(options, 'force') && typeof options.force !== 'boolean') throw fault(400, '强制升级选项必须为布尔值');
@@ -90,6 +95,8 @@ class FirmwareService {
     this.jobs.set(id, job); setImmediate(() => this.run(job)); return this.snapshot(id);
   }
   update(job, state) { job.state = state; job.updatedAt = this.now(); }
+  // 重试重复发送同一份签名/分块字节，并等待匹配transfer、操作和下一偏移的ACK。
+  // 设备幂等规则保证ACK丢失时不二次编程同一Flashword，服务端不擅自跳过未确认块。
   send(job, op, offset, payload, nextOffset) {
     if (!ACTIVE.has(job.state) || this.closed) return Promise.reject(fault(409, '升级任务已结束'));
     const packet = op === protocol.OP.BEGIN_FORCE ? protocol.forceBegin(job.session, job.id, payload, this.key) : protocol.command(op, job.session, job.id, offset, payload);
@@ -111,6 +118,9 @@ class FirmwareService {
     });
   }
   async run(job) {
+    /* 传输状态按设备ACK推进：BEGIN确认准备完成，DATA逐块确认nextOffset后才增加进度。
+       COMMIT发出后设备可能马上重启，即使应答丢失也要进入安装核验，不能重开下载。
+       receivedBytes=全部大小仅表示文件已传完，最终成功由新bootId/摘要/A-B确认共同证明。 */
     if (this.closed || this.jobs.get(job.deviceId) !== job || !ACTIVE.has(job.state)) return;
     try {
       this.update(job, 'transferring'); await this.send(job, job.force ? protocol.OP.BEGIN_FORCE : protocol.OP.BEGIN, 0, job.manifest, 0);
@@ -130,6 +140,8 @@ class FirmwareService {
       this.finish(job, 'failed', error.status ? error.message : '固件升级失败，请检查设备和网络');
     }
   }
+  // COMMIT发出后存在“已安装但ACK在复位中丢失”的窗口，此时保留升级锁等待启动证据。
+  // 超时报告unknown供用户核对，不能假定失败后自动再次覆盖正在试运行的新固件。
   awaitInstallation(job, message = null) {
     if (!ACTIVE.has(job.state) || this.closed || job.state === 'installing') return;
     this.update(job, 'installing'); job.error = message;

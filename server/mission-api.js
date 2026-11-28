@@ -1,4 +1,6 @@
 /* 航线查询供已登录账户使用，保存/启动/停止允许同源管理员和驾驶员。 */
+/* HTTP层只把经过角色、同源和版本校验的请求交给航线库/执行服务。
+ * 保存路线、启动任务、清除实测轨迹分别是不同操作，不能用“地图已显示”代替执行确认。 */
 'use strict';
 const {MissionStore,fault,ID}=require('./mission-store');
 const {MissionService}=require('./mission-service');

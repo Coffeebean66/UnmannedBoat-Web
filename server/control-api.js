@@ -4,6 +4,7 @@ const {ControlService,DEVICE}=require('./control-service');
 const P=require('./control-protocol');
 const {canOperate}=require('./account-permissions');
 const fault=(status,message)=>Object.assign(Error(message),{status});
+// 流式累计时也检查大小，不能只信Content-Length；请求中断/超时都只结束本次读取。
 function readJson(req,limit=1024){
   if(!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type']||'')))return Promise.reject(fault(415,'驾驶请求必须使用JSON'));
   if(Number(req.headers['content-length'])>limit)return Promise.reject(fault(413,'驾驶请求过大'));
@@ -21,6 +22,8 @@ function createControlApi({bridge,accounts,service,serviceOptions={}}={}){
   const manager=service||new ControlService({bridge,...serviceOptions});let closed=false;
   const unsubscribe=accounts?.onInvalidate?.(key=>manager.releaseOwner(key))||(()=>{});
   const json=(res,status,value)=>{if(res.destroyed||res.writableEnded)return;res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
+  // 上位机目标GET允许已登录访客只读，其他控制请求仍要求管理员/驾驶员。
+  // body读取或硬件ACK等待都可能跨越注销/降权，执行前及返回前须再次确认同一会话。
   function authorize(req,res,owner,readOnly=false){
     if(!accounts?.enabled||closed)throw fault(503,'网页操控需要启用平台账户');
     if(!owner||!accounts.isActive(owner)||req.aborted||res.destroyed)throw fault(401,'请登录有效的管理员或驾驶员账户');
@@ -36,6 +39,7 @@ function createControlApi({bridge,accounts,service,serviceOptions={}}={}){
         owner=accounts?.sessionFor?.(req);authorize(req,res,owner,host&&req.method==='GET');
         const read=req.method==='GET',browserRead=read&&!req.headers.origin&&(!req.headers['sec-fetch-site']||req.headers['sec-fetch-site']==='same-origin');
         if(!browserRead&&!accounts.sameOrigin(req))throw fault(403,'请从本站发起网页操控');
+        // 上位机开关是独立的按船事务，不复用网页运动输入或暴露控制租约给调用者。
         if(host){
           if(read){
             if([...url.searchParams.keys()].some(key=>key!=='deviceId')||url.searchParams.getAll('deviceId').length!==1||!DEVICE.test(url.searchParams.get('deviceId')||''))throw fault(400,'无人船标识不正确');

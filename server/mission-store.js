@@ -114,6 +114,9 @@ class MissionStore{
   listQueues(deviceId){return [...this.queues.values()].filter(q=>q.deviceId===deviceId).map(q=>structuredClone(q));}
   getQueue(deviceId,id){const q=this.queues.get(id);if(!q||q.deviceId!==deviceId)throw fault(404,'未找到当前无人船的任务队列');return structuredClone(q);}
   resolveQueue(deviceId,queue){
+    /* 新任务组优先展开自己的routes副本，旧数据缺副本时才按来源ID查询航线库。
+       这里返回完整几何供运行快照使用，并把航线内循环、转场和整组返回距离一起核验。
+       来源ID相同的多个队列项仍按索引保留各自定义，不能去重合并。 */
     const routes=queue.routes?queue.routes.map((route,i)=>({id:queue.routeIds[i],deviceId,revision:queue.revision||1,updatedAt:queue.updatedAt||0,...structuredClone(route)})):queue.routeIds.map(id=>this.get(deviceId,id));let length=0;
     for(let i=0;i<routes.length;i++){
       const route=routes[i],end=route.loopEnabled?route.points[0]:route.points.at(-1);
@@ -124,6 +127,8 @@ class MissionStore{
     if(length>100000)throw fault(400,'队列单轮总长（含各航线循环及转场）不能超过 100 千米');
     return routes;
   }
+  // 队列保存各航线的独立副本，不保存指向原航线的可变引用；同一来源重复加入也各自独立。
+  // revision用于拒绝旧页面覆盖新版本，authorize在真正写入前再次核对当前账户权限。
   saveQueue(deviceId,input,id,revision,authorize){
     if(!DEVICE.test(deviceId||''))throw fault(400,'无人船标识不正确');
     const value=normalizeQueue(input),next=new Map(this.queues);let old;
@@ -149,6 +154,7 @@ class MissionStore{
     const home={deviceId,revision:(old?.revision||0)+1,updatedAt:this.now(),...value},next=new Map(this.homes);next.set(deviceId,home);
     this.commit(this.routes,authorize,next);return structuredClone(home);
   }
+  // 航线、返航点和队列作为一份完整版本原子替换；写盘失败不先覆盖内存中的有效配置。
   commit(next,authorize=()=>{},homes=this.homes,queues=this.queues){
     if(this.error||!this.file)throw fault(503,this.error||'航线存储路径不可用');
     const dir=path.dirname(this.file),tmp=path.join(dir,'.missions-'+crypto.randomBytes(12).toString('hex')+'.tmp');let fd;
@@ -161,6 +167,9 @@ class MissionStore{
     }finally{if(fd!==undefined)fs.closeSync(fd);try{fs.unlinkSync(tmp);}catch(_){/* rename 后无需删除。 */}}
   }
   save(deviceId,input,id,revision,authorize){
+    /* 新航线没有id/revision，修改已有航线必须携带最近读到的revision。
+       在next Map里构建新版本，commit完成持久化后才替换当前目录，防止写盘失败半生效。
+       返回structuredClone隔离调用方草稿，后续拖动不能通过对象引用修改服务器存储。 */
     if(!DEVICE.test(deviceId||''))throw fault(400,'无人船标识不正确');
     const value=normalizeRoute(input),next=new Map(this.routes);let old;
     if(id!==undefined){old=this.get(deviceId,id);if(revision!==old.revision)throw fault(409,'航线已被其他管理员修改，请重新载入');}

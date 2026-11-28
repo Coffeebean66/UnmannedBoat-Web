@@ -9,6 +9,7 @@
   opacity:1;transition:opacity .28s ease,visibility .28s;
 }
 :root[data-startup] .startup-screen { display:grid; }
+/* 配置阶段先隐藏品牌元素并暂停 CSS 动画，避免管理员关闭欢迎页时仍闪过一帧动画。 */
 :root[data-startup="configuring"] .startup-screen > * { visibility:hidden; }
 :root[data-startup="configuring"] .startup-screen::before { visibility:hidden; }
 :root[data-startup="configuring"] .startup-screen * { animation-play-state:paused; }
@@ -85,6 +86,7 @@
   .startup-logo { width:128px;height:73px; }
   .startup-title { font-size:22px; }.startup-loading { margin-top:18px; }
 }
+/* 系统要求减弱动态时停掉装饰动画；是否仍需确认进入由 startup.js 的状态控制。 */
 @media(prefers-reduced-motion:reduce) {
   .startup-screen { transition:none; }
   .startup-orbit,.startup-wave,.startup-logo,.startup-title,.startup-subtitle,.startup-status-dot,.startup-loader::after { animation:none; }

@@ -10,6 +10,8 @@
   const finished=new Promise(resolve=>{resolveFinished=resolve;}),controller=new AbortController(),background=[];
   try{const saved=localStorage.getItem('boat_web_theme_v1');if(saved==='light'||saved==='dark')root.dataset.theme=saved;}catch(_){}
   root.dataset.startup=phase;
+  /* 退出入口统一清理计时器、捕获阶段的键盘监听和背景 inert，并且只完成一次。
+     finished 只表示欢迎层已移除，不代表 MQTT、地图或任何设备数据已经就绪。 */
   function remove(){
     if(removed)return;
     removed=true;clearTimeout(animationTimer);clearTimeout(exitTimer);clearTimeout(configTimer);controller.abort();
@@ -25,6 +27,8 @@
     leaving=true;clearTimeout(animationTimer);root.dataset.startup='leaving';skip.disabled=true;
     if(motion.matches)remove();else exitTimer=setTimeout(remove,280);
   }
+  /* active 是入场动画，waiting 是等待用户确认；跳过动画只进入 waiting，不直接进入后台。
+     圆圈和进度条由 CSS 循环播放，因此等待按键时仍保持动态。 */
   function waitForEntry(){
     if(removed||leaving||phase!=='active')return;
     clearTimeout(animationTimer);phase='waiting';root.dataset.startup=phase;
@@ -36,6 +40,8 @@
     for(const node of document.body.children)if(node!==screen&&node.tagName!=='SCRIPT'){background.push([node,node.inert]);node.inert=true;}
     screen.focus({preventScroll:true});
   }
+  /* 捕获 keydown/keyup，防止用于进入后台的同一次按键继续触发下层驾驶快捷键。
+     自动重复和输入法组合中的按键不作为新的确认操作。 */
   function onKey(event){
     if(removed)return;
     event.preventDefault();event.stopImmediatePropagation();

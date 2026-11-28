@@ -64,7 +64,12 @@ class TelemetryHistory{
   trimTotal(){
     while(this.totalPoints>MAX_TOTAL_POINTS){const oldest=[...this.devices.values()].filter(entry=>entry.samples.length).sort((a,b)=>a.samples[0].receivedAt-b.samples[0].receivedAt)[0];oldest.samples.shift();this.totalPoints--;this.dirty=true;}
   }
+  // latest保留每次完整遥测，samples只按采样周期保存曲线/轨迹摘要，分别限制内存占用。
+  // 入口由MQTT接收驱动，与浏览器是否打开、是否点连接无关。
   record(message){
+    /* 返回sampled表示本次是否新增曲线/轨迹采样点，false也可能已正常刷新latest。
+       latest保留每次完整遥测供打开页面回看；samples降频采摘要，默认每1秒一个点。
+       所有时间保留真实receivedAt，不能在读取历史或写盘时改成“现在”。 */
     if(this.closed)return false;const sample=normalizeSample(message,message?.deviceId,true);if(!sample)return false;
     let entry=this.devices.get(sample.deviceId);
     if(!entry){if(this.devices.size>=this.maxDevices){const oldest=[...this.devices.entries()].sort((a,b)=>a[1].latest.receivedAt-b[1].latest.receivedAt)[0];this.totalPoints-=oldest[1].samples.length;this.devices.delete(oldest[0]);}this.devices.set(sample.deviceId,entry={latest:sample,samples:[]});}else if(sample.receivedAt<entry.latest.receivedAt)return false;
@@ -72,6 +77,7 @@ class TelemetryHistory{
     if(sampled){entry.samples.push(normalizeSample(sample,sample.deviceId));this.totalPoints++;while(entry.samples.length>this.maxPoints||entry.samples[0]?.receivedAt<this.now()-this.maxAgeMs){entry.samples.shift();this.totalPoints--;}this.trimTotal();}
     this.dirty=true;if(this.lastPrunedAt===null||this.now()-this.lastPrunedAt>=10000)this.prune();this.scheduleWrite();return sampled;
   }
+  // 返回副本并保留原接收时间；历史记录只用于展示，不能被当成实时反馈重新驱动船只。
   snapshot(deviceId,{since=0,until=Infinity,limit=600}={}){
     this.prune();const entry=this.devices.get(deviceId),count=Math.min(this.maxPoints,integer(limit,600,1,3600));
     return{deviceId,latest:entry?clone(entry.latest):null,samples:entry?entry.samples.filter(sample=>sample.receivedAt>=since&&sample.receivedAt<=until).slice(-count).map(clone):[],recording:this.status()};
@@ -84,7 +90,12 @@ class TelemetryHistory{
     if(!this.file||this.writeTimer||this.closed||this.blockedFile)return;
     this.writeTimer=setTimeout(()=>{this.writeTimer=null;this.flush();},this.writeIntervalMs);this.writeTimer.unref?.();
   }
+  // 合并写盘请求，先完整写临时文件再rename；写入失败保留dirty，等待后续重新保存。
+  // file为空时仅记录内存历史，不在源码目录随意创建持久文件。
   flush(){
+    /* 在首次await前生成完整JSON快照，磁盘写入期间新record仍可修改内存并重新置dirty。
+       writing串行化写盘，finally发现又变脏则安排下一次，避免旧写盘完成覆盖新请求状态。
+       异常保留内存和dirty并反馈storageError，不将“收到遥测”伪装成“已经落盘”。 */
     if(this.writing)return this.writing;if(!this.file||!this.dirty||this.blockedFile)return Promise.resolve();
     this.prune();this.dirty=false;
     const savedAt=this.now(),value={version:1,savedAt,devices:[...this.devices].map(([deviceId,entry])=>({deviceId,latest:entry.latest,samples:entry.samples}))};

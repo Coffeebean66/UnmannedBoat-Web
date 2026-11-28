@@ -1,4 +1,6 @@
 /* 国标云台与语音：绑定当前船的摄像头，短租约防止按键丢失或浏览器关闭后继续动作。 */
+/* 云台控制使用短租约和续租，停止/失焦/注销需回收当前动作。
+ * 语音与视频准备涉及异步媒体资源，迟到结果也要核对会话，避免取消后又开启推流。 */
 'use strict';
 const crypto = require('node:crypto');
 const { createWvpClient, readWvpConfig } = require('./wvp-client');

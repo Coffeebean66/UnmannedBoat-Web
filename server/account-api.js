@@ -26,12 +26,14 @@ function createAccountApi({env=process.env,now=Date.now,maxSessions=128,sessionM
   const secure=req=>!!req.socket.encrypted||configuredOrigin.startsWith('https:')||local(req)&&req.headers['x-forwarded-proto']==='https';
   const sameOrigin=req=>req.headers.origin===(configuredOrigin||((secure(req)?'https':'http')+'://'+req.headers.host))&&(!req.headers['sec-fetch-site']||req.headers['sec-fetch-site']==='same-origin');
   const keyFrom=req=>{const token=String(req.headers.cookie||'').match(/(?:^|;\s*)boat_account_session=([a-f0-9]{64})(?:;|$)/)?.[1];return token?hash(token).toString('hex'):'';};
+  // invalidate同时通知SSE、网页驾驶和媒体服务，让权限变化立即作用于已有会话。
   function revoke(key){if(sessions.delete(key))events.emit('invalidate',key);}
   function activeKey(key){const value=sessions.get(key);if(!value)return false;const user=users.find(user=>user.id===value.userId);if(closed||value.expiresAt<=now()||!user||user.username!==value.username||user.role!==value.role){revoke(key);return false;}return true;}
   // 在线状态只由浏览器请求或 SSE 心跳刷新；服务器内部授权检查不延长在线时间或登录期限。
   const touchKey=key=>{if(!activeKey(key))return false;sessions.get(key).lastSeenAt=now();return true;};
   const sessionFor=req=>{const key=keyFrom(req);return touchKey(key)?{key,value:sessions.get(key)}:null;};
   const isActive=session=>!!session&&activeKey(session.key)&&sessions.get(session.key)===session.value;
+  // 对浏览器只公开展示身份；role来自服务端会话，不能从URL或localStorage恢复权限。
   const publicUser=session=>session?{username:session.value.username,role:session.value.role}:null;
   const cookie=(req,token,age)=>'boat_account_session='+token+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+age+(secure(req)?'; Secure':'');
   async function body(req,limit=1024){
@@ -49,6 +51,7 @@ function createAccountApi({env=process.env,now=Date.now,maxSessions=128,sessionM
   const visibleUsers=()=>users.map(({id,username,role})=>({id,username,role}));
   const userSnapshot=session=>({users:visibleUsers(),currentUserId:session.value.userId});
   const administrator=session=>!closed&&isActive(session)&&session.value.role==='admin';
+  // 按用户合并多个活跃会话；在线窗口表示最近浏览器活动，不等于永久登录期限。
   function onlineSnapshot(){
     const time=now(),online=new Map();
     for(const [key,value]of sessions){

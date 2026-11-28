@@ -4,14 +4,19 @@ const { DEG, identity, multiply, quaternionMatrix, perspective, lookAt } = requi
 const VERTEX = `
 attribute vec3 a_position;
 attribute vec3 a_normal;
+attribute vec3 a_color;
 uniform mat4 u_model;
 uniform mat4 u_viewProjection;
 varying vec3 v_position;
 varying vec3 v_normal;
+varying vec3 v_color;
+varying vec3 v_localPosition;
 void main() {
   vec4 world = u_model * vec4(a_position, 1.0);
   v_position = world.xyz;
   v_normal = mat3(u_model) * a_normal;
+  v_color = a_color;
+  v_localPosition = a_position;
   gl_Position = u_viewProjection * world;
 }`;
 const FRAGMENT = `
@@ -21,17 +26,30 @@ uniform vec3 u_eye;
 uniform float u_unlit;
 uniform float u_metallic;
 uniform float u_roughness;
+uniform float u_deckTread;
+uniform float u_geometryScale;
+uniform highp mat4 u_model;
 varying vec3 v_position;
 varying vec3 v_normal;
+varying vec3 v_color;
+varying vec3 v_localPosition;
 void main() {
   vec3 normal = normalize(v_normal);
   if (!gl_FrontFacing) normal = -normal;
+  if (u_deckTread > 0.5 && abs(dot(normal, normalize(mat3(u_model) * vec3(0.0, 1.0, 0.0)))) > 0.7) {
+    vec2 p = v_localPosition.xz / u_geometryScale;
+    float a = dot(p, vec2(1.0, 1.0)) * 210.0;
+    float b = dot(p, vec2(1.0, -1.0)) * 210.0;
+    vec2 slope = 0.04 * vec2(cos(a) + cos(b), cos(a) - cos(b));
+    normal = normalize(normal + mat3(u_model) * vec3(slope.x, 0.0, slope.y));
+  }
   vec3 light = normalize(vec3(0.5, 0.9, 0.6));
   vec3 halfDirection = normalize(light + normalize(u_eye - v_position));
   float diffuse = max(dot(normal, light), 0.0);
   float specular = pow(max(dot(normal, halfDirection), 0.0), mix(64.0, 6.0, u_roughness));
-  vec3 color = u_color.rgb * (0.38 + 0.62 * diffuse);
-  color += mix(vec3(0.08), u_color.rgb, u_metallic) * specular * 0.28;
+  vec3 baseColor = u_color.rgb * v_color;
+  vec3 color = baseColor * (0.38 + 0.62 * diffuse);
+  color += mix(vec3(0.08), baseColor, u_metallic) * specular * 0.28;
   color = pow(max(color, vec3(0.0)), vec3(0.454545));
   gl_FragColor = vec4(mix(color, u_color.rgb, u_unlit), u_color.a);
 }`;
@@ -106,13 +124,16 @@ class BoatRenderer {
       };
       this.program = link(VERTEX, FRAGMENT);
       this.locations = {};
-      for (const name of ['model', 'viewProjection', 'color', 'eye', 'unlit', 'metallic', 'roughness'])
+      for (const name of ['model', 'viewProjection', 'color', 'eye', 'unlit', 'metallic', 'roughness', 'deckTread', 'geometryScale'])
         this.locations[name] = gl.getUniformLocation(this.program, `u_${name}`);
       this.position = gl.getAttribLocation(this.program, 'a_position');
       this.normal = gl.getAttribLocation(this.program, 'a_normal');
+      this.vertexColor = gl.getAttribLocation(this.program, 'a_color');
+      this.geometryScale = model.bounds?.scale || 1;
       this.meshes = model.primitives.map(mesh => ({ ...mesh,
         vertices: this.buffer(gl.ARRAY_BUFFER, mesh.positions),
         normalBuffer: this.buffer(gl.ARRAY_BUFFER, mesh.normals),
+        colorBuffer: mesh.colors ? this.buffer(gl.ARRAY_BUFFER, mesh.colors) : null,
         indexBuffer: this.buffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices), count: mesh.indices.length
       }));
       const grid = [];
@@ -167,8 +188,12 @@ class BoatRenderer {
     const viewProjection = multiply(perspective(this.canvas.width / this.canvas.height), lookAt(eye));
     gl.uniformMatrix4fv(this.locations.viewProjection, false, viewProjection);
     gl.uniform3fv(this.locations.eye, eye);
+    gl.uniform1f(this.locations.geometryScale, this.geometryScale);
     gl.enableVertexAttribArray(this.position);
     if (!waterEnabled) {
+      gl.uniform1f(this.locations.deckTread, 0);
+      gl.disableVertexAttribArray(this.vertexColor);
+      gl.vertexAttrib3f(this.vertexColor, 1, 1, 1);
       gl.disableVertexAttribArray(this.normal);
       gl.vertexAttrib3f(this.normal, 0, 1, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.grid);
@@ -186,10 +211,19 @@ class BoatRenderer {
       gl.vertexAttribPointer(this.position, 3, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, mesh.normalBuffer);
       gl.vertexAttribPointer(this.normal, 3, gl.FLOAT, false, 0, 0);
+      if (mesh.colorBuffer) {
+        gl.enableVertexAttribArray(this.vertexColor);
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.colorBuffer);
+        gl.vertexAttribPointer(this.vertexColor, 3, gl.FLOAT, false, 0, 0);
+      } else {
+        gl.disableVertexAttribArray(this.vertexColor);
+        gl.vertexAttrib3f(this.vertexColor, 1, 1, 1);
+      }
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indexBuffer);
       gl.uniform4fv(this.locations.color, mesh.color);
       gl.uniform1f(this.locations.metallic, mesh.metallic);
       gl.uniform1f(this.locations.roughness, mesh.roughness);
+      gl.uniform1f(this.locations.deckTread, mesh.deckTread ? 1 : 0);
       gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
     }
     if (waterEnabled) this.drawWater(viewProjection, eye, time);
@@ -203,6 +237,7 @@ class BoatRenderer {
     // 所有波纹速率都是 0.2 的整数倍，按共同周期回绕可避免长时间运行后的精度下降。
     gl.uniform1f(this.waterLocations.time, Number.isFinite(time) ? Math.max(0, time) % (Math.PI * 10) : 0);
     gl.disableVertexAttribArray(this.normal);
+    gl.disableVertexAttribArray(this.vertexColor);
     gl.enableVertexAttribArray(this.waterPosition);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.water);
     gl.vertexAttribPointer(this.waterPosition, 3, gl.FLOAT, false, 0, 0);

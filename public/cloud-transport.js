@@ -57,7 +57,13 @@
     cancelParameters(message='云端参数连接已断开'){
       if(this.pending)this.finishParameter(this.pending,this.uncertain(this.pending.kind,message));
     }
+    /* 参数读写与连续遥测分开：每次只允许一个事务，等待船端原协议响应再完成 Promise。
+       HTTP/MQTT 发送成功只能说明命令已发出，写入超时后需先读取确认实际生效值。 */
     async request(kind,values){
+      /* 单次事务分五步：检查权限/连接 -> 刷新会话与船端能力 -> POST -> 解码真响应 -> 完成。
+         generation绑定连接，deviceId绑定船，accountGeneration绑定登录会话。
+         pending对象身份还防止旧超时器/迟到回调结束后来创建的新事务。
+         read/optimalRead不附带values；flash/optimalFlash等待较长，给真实Flash擦写留时间。 */
       if(!['read','write','flash','algorithm','optimalRead','optimalWrite','optimalFlash'].includes(kind))throw Error('不支持的参数命令');
       if(this.pending)throw Error('请等待当前云端参数操作完成');
       if(this.readOnly)throw Error(this.parameterReadOnlyReason);
@@ -70,6 +76,8 @@
         pending.timer=setTimeout(()=>this.finishParameter(pending,this.uncertain(kind,kind.startsWith('optimal')?'云端LQR参数请求超时，浏览器未收到服务器确认':'云端参数响应超时，尚未收到设备确认')),kind==='flash'||kind==='optimalFlash'?22000:7000);
         this.notify();
         const current=()=>{
+          /* 发送前检查readOnly，发送后允许一次性令牌被消费导致的暂时不可写。
+             但账户、设备、Broker或实时流变化仍会让结果失效，不能据旧结果更新新界面。 */
           if(this.pending!==pending||this.generation!==generation||this.selectedId!==deviceId||
             window.BoatAuth?.generation!==accountGeneration||!window.BoatAuth?.canManage||
             (!pending.sent&&this.readOnly)||!this.enabled||!this.configurationKnown||!this.brokerConnected||!this.connected||!this.wanted){
@@ -87,6 +95,8 @@
           current();
           if(typeof result.frame!=='string'||result.frame.length!==76||!/^[A-Za-z0-9+/]*={0,2}$/.test(result.frame))throw Error('参数响应格式错误，尚未收到有效设备确认');
           const raw=atob(result.frame),bytes=Uint8Array.from(raw,char=>char.charCodeAt(0));
+          /* 服务端用Base64包住二进制响应，恢复后仍要校验消息类型/版本/长度/CRC。
+             通用、算法、LQR均为56字节，但分别使用0x90/0x91/0x92，不能按长度混认。 */
           const frame=kind.startsWith('optimal')?BoatModules.optimalParameters.response(bytes):kind==='algorithm'?BoatModules.controlAlgorithm.response(bytes):decodeParameterFrame(bytes);
           if(!frame)throw Error(kind.startsWith('optimal')?'LQR参数响应校验失败：'+BoatModules.optimalParameters.inspectResponse(bytes).error:'参数响应校验失败，尚未收到有效设备确认');
           if(kind==='algorithm'){
@@ -114,6 +124,8 @@
       this.emit('cloudstate',this.state());
     }
     async api(path,options={}) {
+      /* serverOffset用请求往返中点估计浏览器与服务器的墙上时钟偏差。
+         这只辅助显示源年龄/转发耗时；不是单片机时钟，也不是船到云的精确单程测量。 */
       const started=Date.now();
       const response=await fetch('/api/cloud/'+path,{credentials:'same-origin',cache:'no-store',...options,
         headers:{'Content-Type':'application/json',...options.headers}});
@@ -175,6 +187,8 @@
       } catch(error){if(token===this.generation)this.disconnect(error.message);throw error;}
       finally{if(token===this.generation)this.connecting=false;}
     }
+    /* SSE 仅传输服务器已接收的遥测；连接打开不等于单片机在线。
+       同时核对连接代次、EventSource 实例和当前选船，丢弃重连/切船前的迟到事件。 */
     openStream(token) {
       if(token!==this.generation||!this.wanted||document.hidden)return;
       const stream=this.stream=new EventSource('/api/cloud/events?device='+encodeURIComponent(this.selectedId),{withCredentials:true});
@@ -201,6 +215,8 @@
           const now=performance.now();
           const wallAge=this.clockKnown&&Number.isFinite(packet.receivedAt)?Date.now()+this.serverOffset-packet.receivedAt:0;
           const age=Math.max(0,Number(packet.ageMs)||0,wallAge);
+          /* packet.ageMs反映服务器已知年龄，wallAge还覆盖排队和浏览器接收延迟。
+             取较大者，不能因为浏览器刚处理SSE就把已在网络中滞留的帧当成新样本。 */
           if(age>=1000||typeof packet.payload!=='string'||packet.payload.length>4096)return;
           const raw=atob(packet.payload),bytes=Uint8Array.from(raw,c=>c.charCodeAt(0));
           if(bytes.length!==176)return;
@@ -231,6 +247,8 @@
         if(current()&&this.live&&performance.now()-this.lastPayloadAt>=1000){this.invalidate('单片机遥测已超时，等待新数据');this.notify();}
       },250);
     }
+    /* 数据失效时撤销实时标记和未完成事务，但保留 wanted，让现有 SSE 可自动恢复。
+       用户主动 disconnect 则递增代次并关流；两种情况不能混用，否则会破坏自动重连。 */
     invalidate(message) {
       this.message=message;
       this.cancelParameters(message);

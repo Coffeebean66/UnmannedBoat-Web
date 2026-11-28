@@ -19,6 +19,8 @@
     for(const animation of animations)animation.cancel();
     animations=[];delete root.dataset.themeTransition;
   }
+  /* update 先应用最终主题，动画再从当前颜色过渡过去；业务代码无需等待动画结束。
+     generation 隔离快速连点产生的完成回调，旧动画不能清除新动画的状态标记。 */
   function run(update,{animate=false}={}){
     const play=animate&&!motion.matches&&!document.hidden&&!window.BoatStartup?.active&&typeof root.animate==='function';
     // 连点时从屏幕当前的中间颜色继续，取消旧动画只影响本模块创建的效果。

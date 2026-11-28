@@ -205,6 +205,8 @@ module.exports = { shortestAngleError, createBoatChartSample, prepareBoatChartSu
 },
 "utils/boatDisplay.js": function(require, module, exports) {
 // 同时检查 MCU 反馈年龄与手机收帧后经过的时间，断流时不显示旧船速。
+/* receivedAt 与 now 使用同一单调时钟，不能混入 Date.now() 的系统时间。
+   返回的 -- 是展示缺失值，不能在后续控制或统计中按数值零处理。 */
 function prepareBoatDisplay(frame, receivedAt, now, connected) {
   const b = frame && frame.boat;
   const elapsed = Math.max(0, now - receivedAt);
@@ -298,6 +300,17 @@ function prepareHistory(result, deviceId, nowWall, nowMono) {
 module.exports = { historyFrame, prepareHistory, MAX_HISTORY_POINTS };
 
 },
+"utils/boatModelProfiles.js": function(require, module, exports) {
+/* 船体网格精度独立于水面、Canvas分辨率和姿态刷新频率。只按需加载选中的GLB。 */
+'use strict';
+const BOAT_MODELS = Object.freeze({
+  low: Object.freeze({ url: 'assets/boat_final_v8_low.glb', label: '低画质船体' }),
+  high: Object.freeze({ url: 'assets/boat_final_v8_high.glb', label: '高画质船体' })
+});
+const DEFAULT_MODEL_QUALITY = 'low';
+module.exports = { BOAT_MODELS, DEFAULT_MODEL_QUALITY };
+
+},
 "utils/boatRenderer.js": function(require, module, exports) {
 /* 微信 Canvas WebGL 1 船体与程序化水面；所有网格只在初始化时上传。 */
 const { DEG, identity, multiply, quaternionMatrix, perspective, lookAt } = require('./boatAttitude');
@@ -305,14 +318,19 @@ const { DEG, identity, multiply, quaternionMatrix, perspective, lookAt } = requi
 const VERTEX = `
 attribute vec3 a_position;
 attribute vec3 a_normal;
+attribute vec3 a_color;
 uniform mat4 u_model;
 uniform mat4 u_viewProjection;
 varying vec3 v_position;
 varying vec3 v_normal;
+varying vec3 v_color;
+varying vec3 v_localPosition;
 void main() {
   vec4 world = u_model * vec4(a_position, 1.0);
   v_position = world.xyz;
   v_normal = mat3(u_model) * a_normal;
+  v_color = a_color;
+  v_localPosition = a_position;
   gl_Position = u_viewProjection * world;
 }`;
 const FRAGMENT = `
@@ -322,17 +340,30 @@ uniform vec3 u_eye;
 uniform float u_unlit;
 uniform float u_metallic;
 uniform float u_roughness;
+uniform float u_deckTread;
+uniform float u_geometryScale;
+uniform highp mat4 u_model;
 varying vec3 v_position;
 varying vec3 v_normal;
+varying vec3 v_color;
+varying vec3 v_localPosition;
 void main() {
   vec3 normal = normalize(v_normal);
   if (!gl_FrontFacing) normal = -normal;
+  if (u_deckTread > 0.5 && abs(dot(normal, normalize(mat3(u_model) * vec3(0.0, 1.0, 0.0)))) > 0.7) {
+    vec2 p = v_localPosition.xz / u_geometryScale;
+    float a = dot(p, vec2(1.0, 1.0)) * 210.0;
+    float b = dot(p, vec2(1.0, -1.0)) * 210.0;
+    vec2 slope = 0.04 * vec2(cos(a) + cos(b), cos(a) - cos(b));
+    normal = normalize(normal + mat3(u_model) * vec3(slope.x, 0.0, slope.y));
+  }
   vec3 light = normalize(vec3(0.5, 0.9, 0.6));
   vec3 halfDirection = normalize(light + normalize(u_eye - v_position));
   float diffuse = max(dot(normal, light), 0.0);
   float specular = pow(max(dot(normal, halfDirection), 0.0), mix(64.0, 6.0, u_roughness));
-  vec3 color = u_color.rgb * (0.38 + 0.62 * diffuse);
-  color += mix(vec3(0.08), u_color.rgb, u_metallic) * specular * 0.28;
+  vec3 baseColor = u_color.rgb * v_color;
+  vec3 color = baseColor * (0.38 + 0.62 * diffuse);
+  color += mix(vec3(0.08), baseColor, u_metallic) * specular * 0.28;
   color = pow(max(color, vec3(0.0)), vec3(0.454545));
   gl_FragColor = vec4(mix(color, u_color.rgb, u_unlit), u_color.a);
 }`;
@@ -407,13 +438,16 @@ class BoatRenderer {
       };
       this.program = link(VERTEX, FRAGMENT);
       this.locations = {};
-      for (const name of ['model', 'viewProjection', 'color', 'eye', 'unlit', 'metallic', 'roughness'])
+      for (const name of ['model', 'viewProjection', 'color', 'eye', 'unlit', 'metallic', 'roughness', 'deckTread', 'geometryScale'])
         this.locations[name] = gl.getUniformLocation(this.program, `u_${name}`);
       this.position = gl.getAttribLocation(this.program, 'a_position');
       this.normal = gl.getAttribLocation(this.program, 'a_normal');
+      this.vertexColor = gl.getAttribLocation(this.program, 'a_color');
+      this.geometryScale = model.bounds?.scale || 1;
       this.meshes = model.primitives.map(mesh => ({ ...mesh,
         vertices: this.buffer(gl.ARRAY_BUFFER, mesh.positions),
         normalBuffer: this.buffer(gl.ARRAY_BUFFER, mesh.normals),
+        colorBuffer: mesh.colors ? this.buffer(gl.ARRAY_BUFFER, mesh.colors) : null,
         indexBuffer: this.buffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices), count: mesh.indices.length
       }));
       const grid = [];
@@ -468,8 +502,12 @@ class BoatRenderer {
     const viewProjection = multiply(perspective(this.canvas.width / this.canvas.height), lookAt(eye));
     gl.uniformMatrix4fv(this.locations.viewProjection, false, viewProjection);
     gl.uniform3fv(this.locations.eye, eye);
+    gl.uniform1f(this.locations.geometryScale, this.geometryScale);
     gl.enableVertexAttribArray(this.position);
     if (!waterEnabled) {
+      gl.uniform1f(this.locations.deckTread, 0);
+      gl.disableVertexAttribArray(this.vertexColor);
+      gl.vertexAttrib3f(this.vertexColor, 1, 1, 1);
       gl.disableVertexAttribArray(this.normal);
       gl.vertexAttrib3f(this.normal, 0, 1, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.grid);
@@ -487,10 +525,19 @@ class BoatRenderer {
       gl.vertexAttribPointer(this.position, 3, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, mesh.normalBuffer);
       gl.vertexAttribPointer(this.normal, 3, gl.FLOAT, false, 0, 0);
+      if (mesh.colorBuffer) {
+        gl.enableVertexAttribArray(this.vertexColor);
+        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.colorBuffer);
+        gl.vertexAttribPointer(this.vertexColor, 3, gl.FLOAT, false, 0, 0);
+      } else {
+        gl.disableVertexAttribArray(this.vertexColor);
+        gl.vertexAttrib3f(this.vertexColor, 1, 1, 1);
+      }
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indexBuffer);
       gl.uniform4fv(this.locations.color, mesh.color);
       gl.uniform1f(this.locations.metallic, mesh.metallic);
       gl.uniform1f(this.locations.roughness, mesh.roughness);
+      gl.uniform1f(this.locations.deckTread, mesh.deckTread ? 1 : 0);
       gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
     }
     if (waterEnabled) this.drawWater(viewProjection, eye, time);
@@ -504,6 +551,7 @@ class BoatRenderer {
     // 所有波纹速率都是 0.2 的整数倍，按共同周期回绕可避免长时间运行后的精度下降。
     gl.uniform1f(this.waterLocations.time, Number.isFinite(time) ? Math.max(0, time) % (Math.PI * 10) : 0);
     gl.disableVertexAttribArray(this.normal);
+    gl.disableVertexAttribArray(this.vertexColor);
     gl.enableVertexAttribArray(this.waterPosition);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.water);
     gl.vertexAttribPointer(this.waterPosition, 3, gl.FLOAT, false, 0, 0);
@@ -577,6 +625,8 @@ function distanceMeters(a, b) {
 
 // 轨迹只在本次首页会话内保留，不写入手机预设、单片机 RAM 或 Flash。
 class BoatTrack {
+  /* project 决定折线输出坐标；网页传入 WGS84 原值，再由统一地图层适配底图。
+     距离筛选仍使用未投影坐标，不能把底图偏移或旋转当作真实船舶位移。 */
   constructor(project = wgs84ToGcj02) {
     this.project = project;
     this.active = false;
@@ -632,6 +682,8 @@ class BoatTrack {
     this.lastRawPoint = null;
   }
 
+  /* active 是本页追踪开关，不影响服务器后台采集或任务分段记录。
+     只在新增/裁剪采样点时更新 revision，页面据此决定是否重建折线图层。 */
   record(raw, now, fixFresh) {
     if (!this.active) return false;
     const point = fixFresh && raw && this.project(raw.latitude, raw.longitude);
@@ -911,8 +963,8 @@ module.exports = { DEFAULTS, normalizeSettings, angleDelta, HapticEvents };
 
 },
 "utils/glbModel.js": function(require, module, exports) {
-/* 加载随包附带的静态纯色 GLB 2.0。保留节点层级和材质颜色，补算法线；
- * 当前船模无纹理、动画或压缩扩展，不需要额外下载 3D 库或解码器。 */
+/* 加载静态GLB 2.0：保留材质、拆分法线和线性顶点色，旧模型缺法线时补算。
+ * 船体网格不依赖外部纹理/压缩解码器，两档模型共用显示边界以保持大小和旋转中心一致。 */
 const { identity, multiply, nodeMatrix, transformPoint } = require('./boatAttitude');
 
 function parseGlb(input) {
@@ -992,21 +1044,33 @@ function parseGlb(input) {
             primitive.extensions || !primitive.attributes) fail('模型不是静态三角网格');
         const positions = readAccessor(primitive.attributes.POSITION, 'VEC3');
         const count = positions.length / 3;
+        const normals = primitive.attributes.NORMAL === undefined ? null : readAccessor(primitive.attributes.NORMAL, 'VEC3');
+        const colors = primitive.attributes.COLOR_0 === undefined ? null : readAccessor(primitive.attributes.COLOR_0, 'VEC3');
+        if (normals && normals.length !== positions.length || colors &&
+            (colors.length !== positions.length || colors.some(value => value < 0 || value > 1))) fail('模型法线或顶点色无效');
         if (count > 65536) fail('模型单个网格顶点过多');
         const sourceIndices = primitive.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) :
           readAccessor(primitive.indices, 'SCALAR');
         if (sourceIndices.length % 3 || sourceIndices.some(value => value >= count)) fail('模型三角索引无效');
         // 本船模的索引文件为 uint32，但实际均小于 65536；转 uint16 兼容 WebGL 1。
         const indices = new Uint16Array(sourceIndices);
+        const normalMatrix = normals ? normalTransform(world) : null;
         for (let i = 0; i < count; i += 1) {
           const point = transformPoint(world, positions.subarray(i * 3, i * 3 + 3));
           point.forEach((value, axis) => { positions[i * 3 + axis] = value; min[axis] = Math.min(min[axis], value); max[axis] = Math.max(max[axis], value); });
+          if (normals) {
+            const [x,y,z] = normals.subarray(i*3,i*3+3);
+            const transformed = [0,1,2].map(row => normalMatrix[row*3]*x + normalMatrix[row*3+1]*y + normalMatrix[row*3+2]*z);
+            const length = Math.hypot(...transformed);
+            normals.set(length > 1e-10 ? transformed.map(value => value/length) : [0,1,0], i*3);
+          }
         }
         const material = (document.materials || [])[primitive.material] || {};
         const pbr = material.pbrMetallicRoughness || {};
         const color = pbr.baseColorFactor || [1, 1, 1, 1];
         if (color.length !== 4 || !color.every(value => Number.isFinite(value) && value >= 0 && value <= 1)) fail('模型颜色无效');
-        primitives.push({ positions, indices, color, normals: computeNormals(positions, indices),
+        primitives.push({ positions, indices, color, colors, normals: normals || computeNormals(positions, indices),
+          deckTread: material.extras?.boatSurface === 'checkerPlate',
           metallic: pbr.metallicFactor === undefined ? 1 : pbr.metallicFactor,
           roughness: pbr.roughnessFactor === undefined ? 1 : pbr.roughnessFactor });
       }
@@ -1019,8 +1083,17 @@ function parseGlb(input) {
   for (const node of scene.nodes || []) visit(node, identity());
   const span = Math.max(...max.map((value, axis) => value - min[axis]));
   if (!primitives.length || !Number.isFinite(span) || span < 1e-8) fail('模型没有可见几何');
-  const center = min.map((value, axis) => (value + max[axis]) / 2);
-  const scale = 2.7 / span;
+  const reference = document.asset.extras?.normalizationBounds;
+  if (reference !== undefined && (!reference || !Array.isArray(reference.min) || !Array.isArray(reference.max) ||
+      reference.min.length !== 3 || reference.max.length !== 3 ||
+      ![...reference.min,...reference.max].every(Number.isFinite) || reference.min.some((value,axis) =>
+        value > min[axis] + span*0.001 || reference.max[axis] < max[axis] - span*0.001 || value > reference.max[axis])))
+    fail('模型显示边界无效');
+  const displayMin = reference?.min || min, displayMax = reference?.max || max;
+  const displaySpan = Math.max(...displayMax.map((value,axis) => value-displayMin[axis]));
+  if (!Number.isFinite(displaySpan) || displaySpan < 1e-8 || displaySpan > span*2) fail('模型显示边界无效');
+  const center = displayMin.map((value, axis) => (value + displayMax[axis]) / 2);
+  const scale = 2.7 / displaySpan;
   // 模型的显示水线以 glTF 世界坐标米为单位，随几何一起归一化。
   // 新船模包含水下推进器，不能再用旧船模中心下方的固定偏移。
   const waterline = document.asset.extras?.waterlineY;
@@ -1031,6 +1104,15 @@ function parseGlb(input) {
     for (let i = 0; i < primitive.positions.length; i += 1)
       primitive.positions[i] = (primitive.positions[i] - center[i % 3]) * scale;
   return { primitives, bounds: { min, max, center, scale }, waterLevel };
+}
+
+/* 逆转置处理非均匀缩放；不能像位置那样乘普通3×3矩阵，否则高光方向会变形。 */
+function normalTransform(m) {
+  const a=m[0],b=m[4],c=m[8],d=m[1],e=m[5],f=m[9],g=m[2],h=m[6],i=m[10];
+  const cofactor=[e*i-f*h,f*g-d*i,d*h-e*g,c*h-b*i,a*i-c*g,b*g-a*h,b*f-c*e,c*d-a*f,a*e-b*d];
+  const determinant=a*cofactor[0]+b*cofactor[1]+c*cofactor[2];
+  if (!Number.isFinite(determinant) || Math.abs(determinant)<1e-12) throw Error('模型法线变换无效');
+  return cofactor.map(value=>value/determinant);
 }
 
 function computeNormals(positions, indices) {
@@ -1288,29 +1370,41 @@ module.exports = { prepareMapVelocity };
 'use strict';
 const R = 6371008.8, RAD = Math.PI / 180;
 const wrap = angle => (angle % 360 + 360) % 360;
+/* 罗盘角差取最短方向，跨越 359°/0° 时仍得到小角差；正值表示顺时针修正。 */
 const angleError = (target, actual) => (target - actual + 540) % 360 - 180;
 function distance(a, b) {
+  /* 输入{latitude,longitude}为十进制度，内部换rad，用Haversine球面公式返回米。
+     浮点舍入可能使h略超[0,1]，先夹紧，避免合法的极近/极远点产生NaN。 */
   const lat = (b.latitude - a.latitude) * RAD, lon = (b.longitude - a.longitude) * RAD;
   const h = Math.sin(lat / 2) ** 2 + Math.cos(a.latitude * RAD) * Math.cos(b.latitude * RAD) * Math.sin(lon / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(Math.max(0, Math.min(1, h))));
 }
 function bearing(a, b) {
+  /* 返回从a看向b的初始真北方位角：[0,360)，东向约90°、南向约180°。
+     这是两点之间的几何方向；不是船头传感器航向，也不从速度推测船头。 */
   const d = (b.longitude - a.longitude) * RAD, x = a.latitude * RAD, y = b.latitude * RAD;
   return wrap(Math.atan2(Math.sin(d) * Math.cos(y), Math.cos(x) * Math.sin(y) - Math.sin(x) * Math.cos(y) * Math.cos(d)) / RAD);
 }
 function destination(a, heading, meters) {
+  /* 已知起点、真北方位角和距离，沿球面大圆求目标点；经度归一化到[-180,180)。
+     用于构造前视瞄准点，不创建/保存任务航点，不能把瞄准点当到点终止条件。 */
   const d = meters / R, h = heading * RAD, lat = a.latitude * RAD;
   const y = Math.asin(Math.sin(lat) * Math.cos(d) + Math.cos(lat) * Math.sin(d) * Math.cos(h));
   const x = a.longitude * RAD + Math.atan2(Math.sin(h) * Math.sin(d) * Math.cos(lat), Math.cos(d) - Math.sin(lat) * Math.sin(y));
   return {latitude: y / RAD, longitude: (x / RAD + 540) % 360 - 180};
 }
 // 沿当前航段向前看，修正横向偏差；超越终点仍返回终点，不能跳过未到达的航点。
+/* alongM 是从航段起点起算的沿线距离，crossM 是横向偏差（航段右侧为正），单位均为米。
+   瞄准点落在当前航段上；到点判定和切换下一航点由调用方单独处理。 */
 function guide(position, start, end, lookAheadM) {
   const lengthM = distance(start, end), d = distance(start, position) / R;
   const delta = angleError(bearing(start, position), bearing(start, end)) * RAD;
   const alongM = Math.atan2(Math.sin(d) * Math.cos(delta), Math.cos(d)) * R;
   const crossM = Math.asin(Math.max(-1, Math.min(1, Math.sin(d) * Math.sin(delta)))) * R;
   const aim = destination(start, bearing(start, end), Math.min(lengthM, Math.max(0, alongM) + lookAheadM));
+  /* 把当前船位投影到航段得到alongM，再向前lookAheadM并限制在终点内。
+     heading指向瞄准点，distanceM仍是距真正终点的距离：前视点不能提前触发到达。
+     前视距离增大通常更平缓，减小通常更贴线；外层还负责速度与横向偏差保护。 */
   return {heading: bearing(position, aim), distanceM: distance(position, end), crossM, alongM, lengthM};
 }
 module.exports = {distance, bearing, destination, guide, wrap, angleError};
@@ -1396,6 +1490,8 @@ module.exports={defaultControl,compileSegment,compile,at,guide,routeLines,routeC
  * 模型参数只在停稳写入时求解，采样周期固定100ms；与原20项参数独立。 */
 'use strict';
 const P=require('./uart4Protocol');
+/* 此顺序同时决定 15 个 uint16 的线缆布局和表单元数据，不能仅为界面排序而调整。
+   scale 是“每个工程单位对应多少协议整数”，默认值 value 已经是协议整数。 */
 const fields=Object.freeze([
   ['speedGainMmS','船速模型稳态增益',100,20000,1000,'m/s',2500,'船速 LQI','100%推进时的稳态船速初估；应以水测结果校准。'],
   ['speedTauMs','船速响应时间常数',100,10000,1000,'s',2000,'船速 LQI','固定推进阶跃后达到最终速度变化约63%的时间。'],
@@ -1420,6 +1516,8 @@ function validate(values){
     fields.some(f=>!Object.hasOwn(values,f.key)||!Number.isInteger(values[f.key])||values[f.key]<f.min||values[f.key]>f.max))throw Error('LQR参数必须包含完整的15项范围内数值');
   return values;
 }
+/* 复用通用参数帧的外壳，但使用独立命令类型；CRC 必须在填入类型和全部参数后重算。
+   sequence 用于关联本次请求，不能用遥测序号或界面当前算法代替。 */
 function command(kind,sequence,values){
   if(!Object.hasOwn(kinds,kind))throw Error('LQR参数命令不正确');
   if(kind==='optimalRead'){if(values!==undefined)throw Error('读取LQR参数不能附带写入值');}else validate(values);
@@ -1447,6 +1545,8 @@ function inspectResponse(value){
   return {frame:{messageType:0x92,status:b[5],requestSequence:u32(6),timestampMs:u32(10),parameters,maxTargetMmS:u16(44)},error:''};
 }
 function response(value){return inspectResponse(value).frame;}
+/* 航线外环在服务器执行，启动任务时将船端确认的定点参数换回秒、权重和角度。
+   运行中任务使用自己的配置快照，界面修改值不会绕过参数确认直接进入控制。 */
 function guidanceConfig(values){validate(values);return {sampleS:.1,headingTauS:values.guidanceTauMs/1000,crossWeight:values.guidanceQCrossX100/100,
   headingWeight:values.guidanceQYawX100/100,inputWeight:values.guidanceRInputX100/100,maxOffsetDeg:values.guidanceMaxCdeg/100};}
 module.exports={fields,defaults,kinds,validate,command,response,inspectResponse,guidanceConfig};
@@ -1833,6 +1933,8 @@ function decodeParameterFrame(bytes) {
 }
 
 // v2 保留旧速度/年龄偏移，26..37 新增经纬度、航向、有效位；Z 不再使用。
+/* 此处解码的是 STM32 转发后的遥测帧，不是 USART3 收到的上位机大端原始帧。
+   x/y 保留东/北方向的有符号分速度；是否有效仍需结合源标志和数据年龄判断。 */
 function decodeVelocityFrame(bytes) {
   const data = normalizeBytes(bytes);
   const hasNavigation = data.length === UART4.RTK_FRAME_SIZE && data[2] === UART4.RTK_VERSION;
@@ -1878,7 +1980,14 @@ function decodeVelocityFrame(bytes) {
 
 // 船体遥测独立于原始RTK帧：船速曲线使用PID实际采用的三点中值合速率。
 // v1/28只有船速信息，v2/36追加航向及三模式；必须同时检查版本、类型和长度。
+/* targetMps/requestedMps 可带正负，actualMps 是无符号合速率；两者符号语义不同。
+   common/turn 使用 X2（0.5% 一格），不能按整个整数值直接显示为百分比。 */
 function decodeBoatFrame(bytes) {
+  /* 船体v2帧布局：0..5头/版本/类型/长度/标志，6..9序号，10..13 MCU毫秒tick，
+     14..15目标mm/s，16..17实际合速率mm/s，18..19共同推进X2，20..21反馈年龄，
+     22..23斜坡前请求mm/s，24..25差速X2，26..31目标/实际/角差cdeg，
+     32控制模式，33航向标志，34..35 CRC。多字节均小端，角差/目标速度有符号。
+     UNKNOWN_AGE转null表示未知，不能显示成65535ms或误当新鲜零年龄。 */
   const data = normalizeBytes(bytes);
   const hasHeading = data.length === UART4.BOAT_FRAME_SIZE && data[2] === UART4.BOAT_VERSION;
   const legacy = data.length === 28 && data[2] === UART4.VERSION;
@@ -1968,6 +2077,8 @@ class UART4StreamParser {
     this.resetStats();
   }
 
+  /* 一次网络通知不保证对应一帧；buffer 保留半帧，frames 返回本次所有完整有效帧。
+     版本、消息类型和长度共同决定布局，不能仅凭相同帧长区分船体与 IMU 数据。 */
   push(input) {
     const bytes = normalizeBytes(input);
     const frames = [];
@@ -2012,6 +2123,9 @@ class UART4StreamParser {
 
       // 电机、参数、新旧RTK、船体与IMU帧均可混合拆包/粘包接收。
       const frameSize = this.buffer[4];
+      /* frameSize只是候选长度，还需同时匹配version/messageType再校验CRC。
+         例如36字节可能是船体或IMU，不能直接按数组长度选择唯一字段表。
+         校验失败时仅移动一个字节再寻头，避免把后面紧跟的正常帧一起丢弃。 */
       if (frameSize !== UART4.FRAME_SIZE &&
           frameSize !== UART4.PARAMETER_FRAME_SIZE && frameSize !== UART4.BOAT_FRAME_SIZE &&
           frameSize !== UART4.IMU_FRAME_SIZE &&

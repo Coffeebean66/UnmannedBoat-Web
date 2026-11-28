@@ -174,6 +174,8 @@
       return this;
     }
 
+    /* 更换底图只替换地图 SDK 实例：先准备资源，再保存视角和图层定义并重建。
+       业务层继续持有统一的标记包装对象，无需因切换高德/卫星图重新创建任务数据。 */
     async switchProvider(provider) {
       if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('不支持的地图类型');
       if (this._destroyed || this.switching) return false;
@@ -193,6 +195,8 @@
         }
         if (this._destroyed) return false;
         viewport = { center: this.getCenter(), zoom: this.getZoom() };
+        /* 保存的是统一WGS84视角和业务折线，不能缓存某个SDK已经偏移后的坐标再转一次。
+           _disposeMap(true)拆原生实例但保留标记包装；_restoreMap重新挂载同一批对象。 */
         tracks = this.lastTrackLines;
         rebuilding = true;
         this._disposeMap(true);
@@ -212,6 +216,8 @@
       } catch (error) {
         if (this._destroyed) return false;
         if (rebuilding) {
+          /* 只有已经拆除旧实例时才需要回退重建；准备Key/SDK阶段失败可继续用原地图。
+             失败也不写入新provider偏好，避免刷新后总是选到本次未能成功加载的来源。 */
           this._disposeMap(true);
           this.provider = previous;
           try { await this._restoreMap(viewport, tracks); } catch (_) { this._disposeMap(true); }
@@ -517,6 +523,8 @@
       this._rotationArrow.style.transform='rotate('+rotation+'deg)';this._rotationLabel.textContent=display+'°';
     }
 
+    /* 坐标转换只发生在这一层：业务输入 WGS84，高德显示前转 GCJ-02，其他底图保留原值。
+       地图旋转改变屏幕方向，不改变这里的地理坐标或船头真北航向。 */
     project(value) {
       const raw = fix(value);
       if (!raw) return null;
@@ -526,6 +534,7 @@
       return convert(raw.latitude, raw.longitude);
     }
 
+    /* 点击、拖动等地图事件沿相反方向转换，服务器存储和任务计算始终使用 WGS84。 */
     unproject(value) {
       const point=fix(value);
       if(!point||this.provider!=='amap')return point;
@@ -533,6 +542,9 @@
     }
 
     createMarker(value, options = {}) {
+      /* 返回统一包装接口，position保留原始WGS84，mapPosition为当前底图坐标。
+         上层任务编辑器只调用包装接口，native对象由本类随切底图重建。
+         标记事件绑定本次挂载实例，旧实例迟到的dragend不能改动新地图上的草稿。 */
       const raw = fix(value);
       if (!this.ready || !raw) return null;
       const element = scope.document.createElement('div');

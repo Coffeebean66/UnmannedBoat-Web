@@ -6,12 +6,16 @@
   const MAP_ZOOM_REPEAT_MS=350;
   const pressed=button=>button?.pressed===true||(Number.isFinite(button?.value)&&button.value>.5);
   // 死区外重新缩放到满量程，满杆仍对应网页设定的运动幅度。
+  /* 死区内归零，死区外重新映射到 0～1，使消除摇杆漂移后仍能达到满量程。 */
   function axis(value,deadzone){
     if(!Number.isFinite(value))return 0;
     const magnitude=Math.abs(clamp(value,-1,1));
     return magnitude<=deadzone?0:Math.sign(value)*(magnitude-deadzone)/(1-deadzone);
   }
   function readPad(pad,deadzone=.15){
+    /* 仅接收浏览器standard映射：左摇杆Y取负对应前进，右摇杆X对应左右转。
+       key由index和id共同组成，防止设备掉线后相同索引被另一只手柄复用。
+       RB持续许可、LB切换接管、B/Start急停；A/RT/十字键交由主画面媒体路由解释。 */
     if(!pad||pad.connected!==true||pad.mapping!=='standard'||!Number.isInteger(pad.index)||pad.index<0||typeof pad.id!=='string'||!pad.id||pad.id.length>1024||!pad.axes||pad.axes.length<4||!pad.buttons||pad.buttons.length<10)return null;
     const axes=Array.from(pad.axes).slice(0,4);
     if(!axes.every(value=>Number.isFinite(value)&&Math.abs(value)<=1))return null;
@@ -60,6 +64,8 @@
     reset(){this.vector={forward:0,turn:0};this.needsNeutral=true;this.engaged=false;}
     resetToggle(){this.previous=null;this.lastTick=null;this.toggleReady=false;this.resetMediaInput();}
     resetMediaInput(){this.zoomReady=false;this.mapZoomDirection=0;this.nextMapZoomAt=0;this.followPending=false;this.driver.cameraControl?.resetGamepadPtz();}
+    /* 媒体按键按主画面路由：地图主画面用于平移/缩放，图传主画面用于云台/镜头。
+       这组输入不要求电机已接管；切设备、切主画面或采样中断后先释放旧动作。 */
     updateMediaInput(sample,previous,now,last){
       const d=this.driver,primary=d.nodes['view-driving'].dataset.primary,context=JSON.stringify([primary,d.context?.deviceId,sample.key]);
       if(this.mediaContext!==context){this.resetMediaInput();this.mediaContext=context;}
@@ -111,6 +117,9 @@
     }
     canAcquire({allowLB=false}={}){return !this.enabled()||!!this.sample&&this.sample.neutral&&(this.sample.buttonsReleased||allowLB&&this.sample.buttonsReleasedExceptLB);}
     prepareAcquire({allowLB=false}={}){
+      /* 接管前重新采样实际手柄，而不是沿用上次tick的“已回中”缓存。
+         使用LB申请时只豁免LB本身，摇杆仍须回中、其他按钮仍须释放。
+         接管完成后begin/reset再次设needsNeutral，防止等待ACK期间被推开的杆立即出力。 */
       if(!this.enabled())return true;
       this.reset();this.lastTick=null;this.scan();this.render();
       if(this.canAcquire({allowLB}))return true;
@@ -119,6 +128,8 @@
     confirmAcquire(){if(!this.enabled())return true;this.scan();return !!this.sample&&!this.sample.stop;}
     begin(){this.reset();this.previous=this.sample;}
     problem(){return this.error||(this.devices.length?'所选手柄未连接或不是标准映射；请选择 Xbox / 标准 PC 手柄。':'未检测到手柄；连接后按一次手柄按钮，再刷新设备。');}
+    /* 每次扫描只使用选中的标准手柄，掉线后不自动替换设备继续驾驶。
+       needsNeutral 要求先回中，RB 是持续驾驶许可；按键切换按边沿触发，避免长按重复。 */
     tick(now){
       if(this.destroyed||!this.driver.visible()){this.resetToggle();return false;}
       const before=JSON.stringify([this.sample,this.engaged,this.needsNeutral,this.error]),last=this.lastTick;this.lastTick=now;

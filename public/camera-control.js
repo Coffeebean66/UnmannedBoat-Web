@@ -120,6 +120,9 @@
       if (this.ptz?.source === 'gamepad') this.endPtz();
     }
     setGamepadDirection(x, y, zoom = 0) {
+      /* x/y/zoom各取-1、0、1，都是离散云台命令而非船舶转向杆量。
+         输入归零先清gamepadNeedsNeutral并停止本手柄动作，之后才能接受新方向。
+         zoom非0时优先执行放大/缩小，不能同时给国标接口发送相互覆盖的方向动作。 */
       if (![x, y, zoom].every(value => [-1, 0, 1].includes(value))) { this.resetGamepadPtz(); return false; }
       // 国标接口每次发送一种操作，RT 变焦优先；方向和变焦共用续租、停止与换向队列。
       const command = zoom ? zoom > 0 ? 'zoomin' : 'zoomout' : (y < 0 ? 'up' : y > 0 ? 'down' : '') + (x < 0 ? 'left' : x > 0 ? 'right' : '');
@@ -138,6 +141,8 @@
       void this.startPtz(command, button, 'gamepad');
       return true;
     }
+    /* 云台使用独立媒体租约，不依赖船端电机接管；鼠标与手柄复用同一套续租/停止流程。
+       开始新动作前等旧停止完成，防止网络乱序导致旧停止终止新的转向。 */
     async startPtz(command, button, source = 'panel') {
       if (!this.usable() || source !== 'gamepad' && !this.opened || !this.config?.enabled) return;
       if (source !== 'gamepad') this.resetGamepadPtz();
@@ -195,9 +200,14 @@
         await this.waitFor(job, pc, 'connectionstatechange', () => pc.connectionState === 'connected', 12000);
       } catch (error) { this.discardPeer(job, direction); throw error; }
     }
+    /* 麦克风授权和摄像头协商都可能晚于用户取消；每一步完成后检查是否仍是当前 talk。
+       若已结束则释放迟到的媒体轨道/会话，不能只隐藏提示而继续占用麦克风。 */
     async startTalk() {
       if (this.nodes.cameraTalkStart.disabled || !this.usable() || this.talk) return;
       const job = { id: this.deviceId, mode: this.nodes.cameraTalkMode.value, controller: new AbortController(), peers: new Map(), waiters: new Set(), ended: false, originalMuted: this.nodes.boatVideo.muted };
+      /* job绑定本船、对讲模式和当前麦克风生命周期；peers可能包含不同音频方向的连接。
+         通话时先静音原视频，防止视频伴音和对讲回传重复播放；结束后只恢复同船原状态。
+         服务器心跳续的是语音会话，不续云台动作，也不续电机驾驶控制。 */
       this.talk = job; this.nodes.boatVideo.muted = true; this.notice('请允许麦克风，正在连接语音…'); this.render();
       try {
         const stream = await this.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
@@ -233,6 +243,8 @@
         this.stopTalk(); this.notice(message, 'danger');
       }
     }
+    /* 本地先中止心跳、等待器和音轨，再尽力通知服务器删除本次语音会话。
+       恢复视频静音状态时还需核对设备，避免旧通话结束影响切船后的新视频。 */
     stopTalk(message) {
       const job = this.talk; if (!job) return;
       this.talk = null; job.ended = true; job.controller.abort(); clearInterval(job.heartbeat); clearTimeout(job.delay); job.delayResolve?.();

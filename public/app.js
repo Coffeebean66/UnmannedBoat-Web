@@ -257,6 +257,8 @@
       (Number.isFinite(state.uplinkUncertaintyMs)?'上行估计误差约 ±'+Math.ceil(state.uplinkUncertaintyMs)+' ms。':'');
     $('deviceUplinkLatency').title=uplinkTitle;$('diagnosticUplinkLatency').title=uplinkTitle;
   }
+  /* 统一把当前设备、权限及遥测新鲜度传给各面板，避免每个界面自行判断而产生状态分歧。
+     latest 是实时帧，historical 是历史快照；历史可用于回看，不能给驾驶控制续期。 */
   function render() {
     if(document.hidden)return;
     driver.update({deviceId:cloud.authenticated?cloud.selectedId:'',connected:link.connected,authenticated:cloud.authenticated,
@@ -306,6 +308,10 @@
     drawChart(now);
   }
   link.addEventListener('frame',({detail:frame})=>{
+    /* frame已经通过协议CRC，但源数据年龄仍要单独判断。
+       at使用performance.now同一时基；Date.now仅用于“最后更新时间”的日历显示。
+       motors/boat/velocity/imu分别缓存，后到的某一类帧不覆盖其他类的序号与到达时间。
+       船速曲线采船体帧里的控制反馈，轨迹位置采RTK帧，三维姿态采IMU帧。 */
     const now=performance.now(),at=Number.isFinite(frame.receivedAtMonotonic)?frame.receivedAtMonotonic:now;
     if(now-at>=1000)return;
     state.lastReceived=at;state.lastUpdateAt=Date.now();
@@ -336,6 +342,9 @@
     $('disconnectButton').disabled=!link.connected&&!waiting&&!link.busy;
   }
   function clearLive() {
+    /* 断开时撤销仪表有效值、动画姿态和当前船位标记，轨迹在断点处另起一段。
+       服务器历史、已保存任务和本地预设分别管理，不由清实时缓存操作删除。
+       收到新连接事件后也先调用此函数，避免新船首帧到来前显示上一条连接的仪表。 */
     state.latest={};state.lastReceived=null;state.forwardDelayMs=null;
     state.uplinkDelayMs=null;state.uplinkRttMs=null;state.uplinkUncertaintyMs=null;
     viewer.reset();horizon.reset();compass.reset();track.stop();track.breakSegment();
@@ -358,6 +367,8 @@
     set('chartHistoryState',link.connected?'实时曲线':chartDate?'最后记录 · '+chartDate.toLocaleString('zh-CN',{hour12:false}):'等待记录');
   }
   // 历史数据由服务器持续采集；打开页面或自动选船后先补齐最近记录，再由 SSE 继续接收实时帧。
+  /* 历史查询可能比实时流晚到，因此同时验证请求号、选船代次和账户代次。
+     回填只合并监测图表和轨迹，不把服务器旧记录当作新的单片机控制确认。 */
   async function hydrateHistory(id,generation) {
     cancelHistory();const token=historyRequest,accountGeneration=window.BoatAuth?.generation;
     const controller=new AbortController();historyController=controller;
@@ -373,6 +384,8 @@
       state.historyEnd=Math.max(state.historyEnd??-Infinity,history.end??-Infinity);
       state.historical=history;state.historyMessage=result.samples.length?'已载入 '+result.samples.length+' 条云端记录':'暂无历史记录，船上线后自动采集';
       const latest=history.latest;
+      /* 只有链路已经实时在线且记录本身不足1秒时，才允许补上尚未收到的帧类别。
+         比较at后保留更新者；离线时历史只用于回看位置/曲线，不点亮实时连接状态。 */
       if(latest&&link.connected&&latest.ageMs<1000){
         const frame=latest.frame;
         for(const [field,present]of [['status',frame.motors],['boat',frame.boat],['velocity',frame.velocity],['imu',frame.imu]])
@@ -497,9 +510,10 @@
   $('animationEnabled').onchange=e=>viewer.configure('animation',e.target.checked);
   $('waterEnabled').onchange=e=>viewer.configure('water',e.target.checked);
   $('quality').onchange=e=>viewer.configure('quality',e.target.value);
+  $('modelQuality').onchange=e=>viewer.configure('modelQuality',e.target.value);
   on('resetView',()=>{viewer.renderer?.resetCamera();viewer.schedule(true);});
   on('yawZero',()=>viewer.yawZero());
-  on('reloadModel',()=>viewer.load());
+  on('reloadModel',()=>viewer.load({reload:true}));
   function renderCloud(s=cloud.state()) {
     const select=$('cloudDevice'),selected=s.selectedId||select.value;
     const signature=JSON.stringify(s.devices.map(d=>[d.id,!!d.online]));
@@ -560,6 +574,8 @@
     set('cloudReadOnlyNotice',cloud.readOnly?cloud.parameterReadOnlyReason+'；已保留的本地草稿仍可保存预设或导出。':'当前通过云端操作设备参数，成功提示以 STM32 响应为准。超时或断连后，写入可能已经生效，请先读取确认再重试。Flash 保存仍需满足停机保护。');
   }
   link.addEventListener('permissionchange',({detail})=>{detail.capabilityOnly?params.updateButtons():params.reset(true);updateConnectionButtons();renderCloud();renderSourceAccess();render();});
+  /* 选船是数据边界：先停旧船网页操控，再清参数确认值、轨迹和解析状态。
+     等待连接期间再次切船时，前一次请求的返回值不能触发旧船历史回填。 */
   async function selectBoat(id,showDetails=true,automatic=false) {
     if(!/^[A-Za-z0-9_-]{1,64}$/.test(id||''))return false;
     if(!automatic)autoSelectionSuppressed=false;
@@ -611,7 +627,12 @@
   cloud.initialize().catch(()=>{cloud.message='无法读取云端配置，请检查服务器连接';renderCloud();});
   set('supportNotice','无人船通过 MQTT 向服务器上报，浏览器通过同源 HTTP/SSE 接收实时数据。船→云延迟在船端校时完成后显示；合计为船→云估计值与云→网页转发耗时之和，不含传感器采样或画面绘制。旧固件或校时失效时显示 --。远程访问建议使用 HTTPS；地图底图需要联网。');
   readChartPalette();setupMap();mapVectors=new MapVelocityView(map);mapMission=new MapMissionView(map);render();
+  /* 地图、视频与三维画布在不同工作区复用实例；布局变化后再通知它们重新计算尺寸。
+     隐藏画面的渲染循环可以暂停，数据连接和后台任务执行由各自模块管理。 */
   function refreshWorkspace() {
+    /* 同一个地图/视频/姿态元素在后台和驾驶工作区移动，不能切页就再开一条数据流。
+       下一动画帧再读取尺寸，确保DOM已进入目标容器；隐藏画布不执行无尺寸绘制。
+       viewer.catchUp只追到最新姿态，不补播隐藏期间积压的每个历史动作。 */
     videoView.setVisible(['video','driving'].includes(window.BoatWorkspace?.current)&&!document.hidden);
     cameraControl.setVisible(['video','driving'].includes(window.BoatWorkspace?.current)&&!document.hidden);
     videoRecording.setVisible(window.BoatWorkspace?.current==='video'&&!document.hidden);

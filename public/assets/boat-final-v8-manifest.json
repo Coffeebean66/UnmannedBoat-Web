@@ -1,0 +1,20 @@
+{
+  "source": "boat_final_v8.blend",
+  "sourceSha256": "4cab7abe1ac45b89f5c52d8bf6d0d41586aa216825b297e96c4c2911648340c4",
+  "variants": [
+    {
+      "quality": "high",
+      "triangles": 1075659,
+      "bytes": 26513300,
+      "objects": 20,
+      "primitives": 74
+    },
+    {
+      "quality": "low",
+      "triangles": 61264,
+      "bytes": 2051856,
+      "objects": 20,
+      "primitives": 25
+    }
+  ]
+}
