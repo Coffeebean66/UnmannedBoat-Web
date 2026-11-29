@@ -5,16 +5,17 @@
     {
       "quality": "high",
       "triangles": 1075659,
-      "bytes": 26513300,
+      "bytes": 26512700,
       "objects": 20,
       "primitives": 74
     },
     {
       "quality": "low",
       "triangles": 61264,
-      "bytes": 2051856,
+      "bytes": 2051492,
       "objects": 20,
       "primitives": 25
     }
-  ]
+  ],
+  "bodyFinish": "silver"
 }

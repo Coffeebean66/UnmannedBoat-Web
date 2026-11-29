@@ -10,6 +10,16 @@ import bpy
 import numpy as np
 
 
+# 网页主体采用银灰色铝合金；值为线性 RGB，保留各材质原有金属度与粗糙度。
+WEB_SILVER_COLORS = {
+    "Alu_silver": [0.44, 0.46, 0.49, 1],
+    "Alu_checker_plate": [0.40, 0.42, 0.45, 1],
+    "Hatch_alu": [0.43, 0.45, 0.48, 1],
+    "Alu_polished": [0.64, 0.67, 0.71, 1],
+    "Weld_bead": [0.36, 0.38, 0.41, 1]
+}
+
+
 def socket_value(socket, generated, local):
     """把源雷达环的物体坐标/Z/Map Range/Color Ramp材质烘焙为线性顶点颜色。"""
     count = len(generated)
@@ -100,7 +110,7 @@ def main():
     for quality in ['high', 'low']:
         document = {
             'asset': {'version': '2.0', 'generator': 'UnmannedBoat Blender boat exporter', 'extras': {
-                'source': source.name, 'sourceSha256': source_hash, 'quality': quality,
+                'source': source.name, 'sourceSha256': source_hash, 'quality': quality, 'bodyFinish': 'silver',
                 'bodyAxes': 'X forward, Y port, Z up', 'waterlineY': args.waterline,
                 'waterlineNote': 'Display effect only; not a measured draft', 'normalizationBounds': bounds,
             }},
@@ -130,7 +140,7 @@ def main():
             color = list(principled.inputs['Base Color'].default_value) if principled else list(mat.diffuse_color) if mat else [0.7, 0.7, 0.7, 1]
             colored = bool(principled and principled.inputs['Base Color'].is_linked)
             entry = {'name': name, 'doubleSided': True, 'pbrMetallicRoughness': {
-                'baseColorFactor': [1, 1, 1, 1] if colored else color,
+                'baseColorFactor': WEB_SILVER_COLORS.get(name, [1, 1, 1, 1] if colored else color),
                 'metallicFactor': principled.inputs['Metallic'].default_value if principled else 0,
                 'roughnessFactor': principled.inputs['Roughness'].default_value if principled else 0.6,
             }}
@@ -206,7 +216,7 @@ def main():
         target = args.output / f'boat_final_v8_{quality}.glb'
         size = write_glb(target, document, binary)
         summaries.append({'quality': quality, 'triangles': total, 'bytes': size, 'objects': len(report), 'primitives': sum(len(m['primitives']) for m in document['meshes'])})
-    (args.output / 'boat-final-v8-manifest.json').write_text(json.dumps({'source': source.name, 'sourceSha256': source_hash, 'variants': summaries}, indent=2) + '\n', encoding='utf8')
+    (args.output / 'boat-final-v8-manifest.json').write_text(json.dumps({'source': source.name, 'sourceSha256': source_hash, 'bodyFinish': 'silver', 'variants': summaries}, indent=2) + '\n', encoding='utf8')
     print(json.dumps({'variants': summaries}), flush=True)
 
 
